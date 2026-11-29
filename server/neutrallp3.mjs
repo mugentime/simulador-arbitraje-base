@@ -109,6 +109,8 @@ export class NeutralLp3 {
       addUsd: Number(env("ADD_USD", 0)),
       addEveryH: Number(env("ADD_EVERY_H", 24)),
       addMinUsd: Number(env("ADD_MIN_USD", 20)),
+      fundEth: env("FUND_ETH", "0") === "1", // si falta USDC para la apertura, cambia ETH de la wallet de Base por USDC
+      ethKeep: ethers.parseEther(String(env("ETH_KEEP", "0.01"))), // ETH que nunca se cambia (gas de todos los módulos)
     };
     this.busy = false; this.timer = null; this.lastLine = 0;
   }
@@ -212,7 +214,12 @@ export class NeutralLp3 {
   async open(tag) {
     const run = (this.s.runs[tag] ??= { tries: 0 });
     if (!this.s.manager || run.tries >= 3) return;
-    const have = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6;
+    let have = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6;
+    if (have < this.cfg.usd && this.cfg.fundEth && !run.ethFunded) {
+      run.ethFunded = true; // una sola vez por etiqueta
+      await this.fundFromEth(this.cfg.usd - have).catch((e) => this.note(`apertura ${tag}: cambio de ETH a USDC falló · ${(e.shortMessage || e.message).slice(0, 160)}`));
+      have = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6;
+    }
     const C = have >= this.cfg.usd ? this.cfg.usd : have >= this.cfg.usd * 0.97 ? Math.floor(have * 100) / 100 : this.cfg.usd;
     if (have < C) { if (!run.waitNoted) { run.waitNoted = true; await this.note(`apertura ${tag}: esperando fondeo · USDC en wallet $${have.toFixed(2)} de $${C}`); } return; }
     run.tries++;
@@ -234,6 +241,17 @@ export class NeutralLp3 {
       const r = await this.read();
       await this.note(`abierta #${this.s.tokenId} · LP $${r.lp.toFixed(2)} · Arcadia deuda $${(Number(r.debt) / 1e8 * r.btc).toFixed(2)} salud ${r.h.arc.toFixed(3)} · XLend salud ${r.h.xlend.toFixed(3)} · neto ETH $${r.net.eth.toFixed(2)} BTC $${r.net.btc.toFixed(2)} · capital $${r.equity.toFixed(2)}`);
     } catch (e) { await this.note(`apertura ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 200)}`); }
+  }
+
+  /** Cambia ETH de la wallet de Base por `usd` de USDC (+$0.50) en el pool WETH/USDC 0.05 %, sin bajar de ethKeep + minEth. */
+  async fundFromEth(usd) {
+    const pr = await this.prices(), want = usd + 0.5;
+    const ethIn = ethers.parseEther((want / pr.eth * 1.01).toFixed(18));
+    const bal = await this.provider.getBalance(this.me);
+    if (bal - ethIn < this.cfg.ethKeep + this.cfg.minEth) throw new Error(`solo hay ${ethers.formatEther(bal)} ETH; no se baja de ${ethers.formatEther(this.cfg.ethKeep + this.cfg.minEth)}`);
+    const R = new ethers.Interface(["function exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96)) payable returns (uint256)"]);
+    const data = R.encodeFunctionData("exactInputSingle", [{ tokenIn: NLP.WETH, tokenOut: NLP.USDC, fee: 500, recipient: this.me, amountIn: ethIn, amountOutMinimum: BigInt(Math.floor(want * 0.985 * 1e6)), sqrtPriceLimitX96: 0n }]);
+    await this.send(`fondeo: ${ethers.formatEther(ethIn)} ETH → ≈ $${want.toFixed(2)} USDC para completar la apertura`, { to: NLP.ROUTER, data, value: ethIn });
   }
 
   async monitor() {
