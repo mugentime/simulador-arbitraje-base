@@ -17,6 +17,7 @@ import { RevertLend } from "./revertlend.mjs";
 import { RevertLoan } from "./revertloan.mjs";
 import { NeutralLp } from "./neutrallp.mjs";
 import { NeutralLp2 } from "./neutrallp2.mjs";
+import { NeutralLp3 } from "./neutrallp3.mjs";
 import { SpcxLp, SpcxFund } from "./spcxlp.mjs";
 import { beefyWallet, beefyWalletLine, walletBalances, walletBalancesLine } from "./beefywallet.mjs";
 import { beefyDashboard, beefyDashLine, carryDash } from "./beefydash.mjs";
@@ -267,6 +268,7 @@ async function loop() {
       await ensureRevertLoan(exec, p).catch((e) => diag(`revert-préstamo: no arrancó · ${e.message}`));
       await ensureNeutralLp(exec, p).catch((e) => diag(`lp-neutral: no arrancó · ${e.message}`));
       await ensureNeutralLp2(exec, p).catch((e) => diag(`lp-neutral2: no arrancó · ${e.message}`));
+      await ensureNeutralLp3(exec, p).catch((e) => diag(`lp-neutral3: no arrancó · ${e.message}`));
       await ensureSpcx(exec, p).catch((e) => diag(`lp-spcx: no arrancó · ${e.message}`));
       if (process.env.STRATEGY && process.env.STRATEGY_RUN) {
         if (!strategy) { strategy = new Strategy({ executor: exec, provider: p, store, diag }); strategy.reserveStable = mirrorReserve; strategy.reserveDollars = spcxReserveUsdg; await strategy.init(); }
@@ -342,7 +344,20 @@ let neutralLp2 = null;
 /** USDC de Base apartado para el próximo depósito de la espejo (crudo, 6 decimales): el DCA y las recargas no lo usan. */
 function mirrorReserveNlp2() { return CHAIN_CFG.key === "base" && neutralLp2 ? BigInt(Math.round(neutralLp2.reserveUsd() * 1e6)) : 0n; }
 /** USDC de Base apartado: depósito de la espejo + tramos pendientes del fondeo de lp-spcx. */
-function mirrorReserve() { return mirrorReserveNlp2() + (CHAIN_CFG.key === "base" && spcxFund ? spcxFund.reserve() : 0n); }
+function mirrorReserve() { return mirrorReserveNlp2() + mirrorReserveNlp3() + (CHAIN_CFG.key === "base" && spcxFund ? spcxFund.reserve() : 0n); }
+// lp-neutral3 (doc 43): espejo con el LP de colateral en Arcadia (presta cbBTC al 83.3 %) y la cobertura de ETH en XLend.
+let neutralLp3 = null;
+/** USDC de Base apartado para la apertura / depósito de lp-neutral3 (crudo, 6 decimales). */
+function mirrorReserveNlp3() { return CHAIN_CFG.key === "base" && neutralLp3 ? BigInt(Math.round(neutralLp3.reserveUsd() * 1e6)) : 0n; }
+/** Solo corre con NLP3_OPEN (o con una posición ya guardada); NLP3=0 lo apaga. */
+async function ensureNeutralLp3(exec, p) {
+  if (CHAIN_CFG.key !== "base" || process.env.NLP3 === "0") return;
+  if (!neutralLp3) {
+    if (!process.env.NLP3_OPEN && !(await store.get("nlp3"))?.tokenId) return;
+    neutralLp3 = new NeutralLp3({ executor: exec, provider: p, store, diag, peer: neutralLp }); await neutralLp3.init(); neutralLp3.start();
+    await diag(`lp-neutral3: activo · ${neutralLp3.s.tokenId ? `vigila #${neutralLp3.s.tokenId}` : `apertura ${neutralLp3.cfg.tag} ($${neutralLp3.cfg.usd})`} · cada ${neutralLp3.cfg.everyS} s · k ${neutralLp3.cfg.k} · XLend objetivo ${neutralLp3.cfg.xlendTarget} · disparadores Arcadia ${neutralLp3.cfg.arcTrigger} XLend ${neutralLp3.cfg.xlendTrigger} emergencia ${neutralLp3.cfg.emergency}`);
+  } else { neutralLp3.x = exec; neutralLp3.provider = p; neutralLp3.peer = neutralLp; }
+}
 // lp-spcx (doc 38): LP SPCX/USDG en Robinhood + corto en Hyperliquid; su fondeo corre en el worker de Base.
 let spcxLp = null, spcxFund = null;
 async function ensureSpcx(exec, p) {
@@ -399,6 +414,7 @@ async function dcaOnlyLoop(exec, p) {
   await ensureRevertLoan(exec, p).catch((e) => diag(`revert-préstamo: no arrancó · ${e.message}`));
       await ensureNeutralLp(exec, p).catch((e) => diag(`lp-neutral: no arrancó · ${e.message}`));
       await ensureNeutralLp2(exec, p).catch((e) => diag(`lp-neutral2: no arrancó · ${e.message}`));
+      await ensureNeutralLp3(exec, p).catch((e) => diag(`lp-neutral3: no arrancó · ${e.message}`));
       await ensureSpcx(exec, p).catch((e) => diag(`lp-spcx: no arrancó · ${e.message}`));
   await diag(`servidor: modo solo DCA (sin arbitraje, flashloans, liquidaciones, harvests, mempool ni eventos) · estrategia ${strategy ? `${strategy.kind} ${process.env.STRATEGY_VAULT_ID ?? ""}` : "—"}${process.env.DCA_EXTRA ? ` + extra ${process.env.DCA_EXTRA}` : ""} · recargas ${topups.length} · puente ${bridger ? "sí" : "no"}`);
   const until = Date.now() + 3600_000, tick = Math.max(15, Number(process.env.DCA_TICK_S ?? 60)) * 1000;
@@ -527,6 +543,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.url.startsWith("/api/needs")) {
     res.writeHead(200, headers); return res.end(JSON.stringify(strategy?.fundingNeed?.() ?? { needUsd: 0 }));
+  }
+  if (req.url.startsWith("/api/neutral-lp3")) {
+    res.writeHead(200, headers); return res.end(J(neutralLp3 ? neutralLp3.view() : { ready: false }));
   }
   if (req.url.startsWith("/api/neutral-lp2")) {
     res.writeHead(200, headers); return res.end(J(neutralLp2 ? neutralLp2.view() : { ready: false }));

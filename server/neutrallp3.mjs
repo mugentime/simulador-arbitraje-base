@@ -1,0 +1,359 @@
+// LP delta-neutral v3, "espejo Arcadia" (Jose, 2026-11-29): misma posición que la espejo (Uniswap v3 WETH/cbBTC 0.05 %, rango
+// ±NLP3_RANGE_PCT, neutral en ETH y BTC) con más apalancamiento: el LP es colateral en Arcadia (cuenta de margen con acreedor =
+// alberca cbBTC, factor 83.3 % contra 73.6 % de Revert) y la cobertura de ETH sigue en XLend.
+//   Pata BTC: deuda cbBTC en Arcadia = cbBTC del LP + cbBTC extra E que va de colateral a XLend.
+//   Pata ETH: deuda WETH en XLend contra colateral USDC (capital) + cbBTC (E).
+//   Tamaño (C = capital): V = LT_USDC·C / (hx·w0 − LT_BTC·(k − (1 − w0))), deuda WETH = w0·V, E = (k − (1 − w0))·V,
+//   deuda cbBTC = k·V. k = NLP3_K (deuda Arcadia / valor del LP, 0.78), hx = NLP3_XLEND_TARGET (salud XLend al abrir, 1.09).
+//   Con k = 0.78 y hx = 1.09 el LP es ≈ 2.6 veces el capital (la espejo de Revert: ≈ 1.74).
+// Contrato NeutralLpManagerV3 (contracts/src/NeutralLpManagerV3.sol). Estado en la clave "nlp3". Nada corre sin NLP3_OPEN.
+//   Monitor cada NLP3_EVERY_S (60 s):
+//     · salud Arcadia (valor de liquidación / margen usado) < disparador → saca cbBTC de XLend y repaga Arcadia;
+//     · salud XLend < disparador → pide cbBTC en Arcadia y lo pone de colateral en XLend;
+//     · si el traspaso no alcanza y una salud < emergencia → desapalanca 25 % con flashloan;
+//     · fuera de rango N minutos seguidos → re-centra (el cambio deja WETH = deuda WETH y cbBTC = deuda cbBTC − E: neutral).
+//     · depósito periódico opcional (NLP3_ADD_USD cada NLP3_ADD_EVERY_H horas) del USDC de la wallet.
+//   Cierre: NLP3_CLOSE=<etiqueta>. Cada transacción se simula con eth_call antes de enviarse.
+import fs from "node:fs";
+import { ethers } from "ethers";
+import { rangeTicks, amountsFor, recenterDue } from "./revertloan.mjs";
+import { NLP, token0Share, recordCollected, trackCapital, avgCapital } from "./neutrallp.mjs";
+
+const ART = JSON.parse(fs.readFileSync(new URL("./artifacts/NeutralLpManagerV3.json", import.meta.url)));
+
+export const NLP3 = {
+  FACTORY: "0xDa14Fdd72345c4d2511357214c5B89A919768e59", // Arcadia Factory (Base)
+  LENDER: "0xa37E9b4369dc20940009030BfbC2088F09645e3B", // Arcadia LendingPool cbBTC (Base) · leído on-chain 2026-11-29
+  XPOOL: "0x09b11746DFD1b5a8325e30943F8B3D5000922E03", // XLend (Aave v3)
+  A_USDC: "0xf17182f6f28Ded63B77A2Bb774c58aDe44612bE4",
+  A_CBBTC: "0xdf2730830c77780A11248945C342c002DB73A8Be",
+  DEBT_WETH: "0xe99Ec9b8EA5322D8B5BDC66dad3D2294dC61b740",
+  LT_USDC: 0.85, LT_BTC: 0.79, // umbrales de liquidación de XLend (on-chain 2026-11-29)
+  ARC_CF: 0.833, ARC_LF: 0.9408, // factores de Arcadia para el LP WETH/cbBTC con acreedor cbBTC (on-chain 2026-11-29)
+};
+
+const I = new ethers.Interface([
+  "function approve(address,uint256) returns (bool)",
+  "function allowance(address,address) view returns (uint256)",
+  "function balanceOf(address) view returns (uint256)",
+  "function positions(uint256) view returns (uint96,address,address token0,address token1,uint24 fee,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256,uint256,uint128 tokensOwed0,uint128 tokensOwed1)",
+  "function collect((uint256 tokenId,address recipient,uint128 amount0Max,uint128 amount1Max)) returns (uint256 amount0,uint256 amount1)",
+  "function getUserAccountData(address) view returns (uint256 totalCollateralBase,uint256 totalDebtBase,uint256 availableBorrowsBase,uint256 currentLiquidationThreshold,uint256 ltv,uint256 healthFactor)",
+  "function getOpenPosition(address) view returns (uint256)",
+  "function getCollateralValue() view returns (uint256)",
+  "function getUsedMargin() view returns (uint256)",
+  "function getLiquidationValue() view returns (uint256)",
+  "function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,uint8,bool)",
+]);
+const M = new ethers.Interface(ART.abi);
+const MAX128 = (1n << 128n) - 1n;
+const MAXU = ethers.MaxUint256;
+const env = (k, d) => process.env[`NLP3_${k}`] ?? d;
+
+// ---------------------------------------------------------------- funciones puras (test-local/test_neutrallp3.mjs)
+/** Tamaño de la apertura o de un depósito de C USD. w0 = parte del LP en WETH; k = deuda Arcadia / LP; hx = salud de XLend buscada. */
+export function sizing3(C, w0, k = 0.78, hx = 1.09, ltU = NLP3.LT_USDC, ltB = NLP3.LT_BTC) {
+  const den = hx * w0 - ltB * (k - (1 - w0));
+  if (!(den > 0) || !(k > 1 - w0)) throw new Error(`tamaño imposible (k ${k}, w0 ${w0.toFixed(3)}, hx ${hx})`);
+  const V = ltU * C / den;
+  return { V, W: w0 * V, E: (k - (1 - w0)) * V, D: k * V, lev: V / C };
+}
+/** Exposición neta en USD: LP − deuda WETH (ETH) y LP + colateral cbBTC − deuda Arcadia (BTC). Montos crudos. */
+export function netExposure3({ a0, a1, dW, aB, debt, eth, btc }) {
+  const ethN = (a0 - dW) / 1e18 * eth, btcN = (a1 + aB - debt) / 1e8 * btc;
+  return { eth: ethN, btc: btcN, sum: ethN + btcN };
+}
+/** cbBTC (sat) a sacar de XLend para repagar Arcadia: lleva la salud de Arcadia (liq / margen) a `target` sin bajar XLend de `floor`.
+ *  Arcadia: liq y used en sat. XLend: coll·lt y deuda en USD (8 dec del oráculo, aquí en USD); btc = precio. */
+export function xlendToArcadiaSat({ arcLiq, arcUsed, xCollLt, xDebt, btc }, target, floor, ltB = NLP3.LT_BTC) {
+  const want = arcUsed - arcLiq / target; // repagar `want` baja el margen usado
+  const roomUsd = xDebt > 0 ? (xCollLt - floor * xDebt) / ltB : Infinity;
+  const room = roomUsd / btc * 1e8;
+  return Math.max(0, Math.floor(Math.min(want, room)));
+}
+/** cbBTC (sat) a pedir en Arcadia y poner en XLend: lleva XLend a `target` sin bajar Arcadia (valor de colateral / margen) de `floor`. */
+export function arcadiaToXlendSat({ arcColl, arcUsed, xCollLt, xDebt, btc }, target, floor, ltB = NLP3.LT_BTC) {
+  const wantUsd = (target * xDebt - xCollLt) / ltB;
+  const room = arcColl / floor - arcUsed;
+  return Math.max(0, Math.floor(Math.min(wantUsd / btc * 1e8, room)));
+}
+/** Cambio del re-centrado que deja el inventario neutral: WETH = deuda WETH, el resto en cbBTC. px = cbBTC crudo por WETH crudo. */
+export function neutralSwap({ x0, dW, px }, slipBps = 80) {
+  const k = 1 - slipBps / 1e4;
+  if (x0 > dW) { const amountIn = (x0 - dW) * 0.999; return { sellToken0: true, amountIn: BigInt(Math.floor(amountIn)), minOut: BigInt(Math.floor(amountIn * px * k)) }; }
+  const amountIn = (dW - x0) * px * 1.001;
+  return { sellToken0: false, amountIn: BigInt(Math.floor(amountIn)), minOut: BigInt(Math.floor(amountIn / px * k)) };
+}
+
+export class NeutralLp3 {
+  constructor({ executor, provider, store, diag, peer }) {
+    this.x = executor; this._p = provider; this.store = store; this.diag = diag; this.peer = peer ?? null;
+    this.cfg = {
+      tag: env("OPEN", null),
+      usd: Number(env("USD", 50)),
+      k: Number(env("K", 0.78)),
+      xlendTarget: Number(env("XLEND_TARGET", 1.09)),
+      rangePct: Number(env("RANGE_PCT", 2)),
+      outMin: Number(env("RECENTER_OUT_MIN", 30)),
+      cooldownMin: Number(env("RECENTER_COOLDOWN_MIN", 30)),
+      arcTrigger: Number(env("ARC_TRIGGER", 1.12)), // salud de liquidación de Arcadia (al abrir ≈ 0.9408 / 0.78 = 1.206)
+      arcTarget: Number(env("ARC_TARGET", 1.18)),
+      arcFloor: Number(env("ARC_FLOOR", 1.02)), // valor de colateral / margen usado (Arcadia no presta por debajo de 1)
+      xlendTrigger: Number(env("XLEND_TRIGGER", 1.05)),
+      xlendFloor: Number(env("XLEND_FLOOR", 1.06)),
+      emergency: Number(env("EMERGENCY", 1.03)),
+      everyS: Math.max(15, Number(env("EVERY_S", 60))),
+      slipBps: Number(env("SLIP_BPS", 80)),
+      minEth: ethers.parseEther(String(env("MIN_ETH", "0.002"))),
+      close: env("CLOSE", null),
+      addUsd: Number(env("ADD_USD", 0)),
+      addEveryH: Number(env("ADD_EVERY_H", 24)),
+      addMinUsd: Number(env("ADD_MIN_USD", 20)),
+    };
+    this.busy = false; this.timer = null; this.lastLine = 0;
+  }
+  get provider() { return this.peer?.provider ?? this._p; }
+  set provider(p) { this._p = p; }
+  get me() { return this.x?.wallet?.address; }
+  get live() { return this.x?.mode === "live" && !!this.me; }
+  /** USDC de la wallet apartado para la apertura o el depósito periódico (no lo usan el DCA ni otras recargas). */
+  reserveUsd() {
+    if (this.cfg.tag && !this.s?.runs?.[this.cfg.tag]?.done && !this.s?.tokenId) return this.cfg.usd;
+    return this.cfg.addUsd > 0 && this.s?.tokenId ? this.cfg.addUsd : 0;
+  }
+
+  async init() { this.s = (await this.store.get("nlp3")) ?? { runs: {}, tokenId: null, events: [], actions: 0, recenters: 0, transfers: 0, deleverages: 0 }; }
+  async save() { this.s.updatedAt = Date.now(); await this.store.set("nlp3", this.s); }
+  async note(m) { this.s.events.unshift({ t: Date.now(), m }); this.s.events.length = Math.min(this.s.events.length, 80); await this.diag(`lp-neutral3: ${m}`); }
+  start() {
+    if (this.timer) return;
+    const run = () => this.tick().catch((e) => this.note(`error ${(e.shortMessage || e.message || String(e)).slice(0, 180)}`).catch(() => {}));
+    this.timer = setInterval(run, this.cfg.everyS * 1000);
+    setTimeout(run, 30_000);
+  }
+  c(addr, p = this.provider) { return new ethers.Contract(addr, I, p); }
+  mgr(fn, args) { return { to: this.s.manager, data: M.encodeFunctionData(fn, args) }; }
+  dl() { return BigInt(Math.floor(Date.now() / 1000) + 600); }
+  async sim(tx) { const t = { from: this.me, ...tx }; await this.provider.call(t); return (await this.provider.estimateGas(t)) * 13n / 10n; }
+  async send(step, tx) {
+    const gasLimit = await this.sim(tx);
+    const eth = await this.provider.getBalance(this.me), fee = await this.provider.getFeeData();
+    if (eth - gasLimit * (fee.maxFeePerGas ?? fee.gasPrice ?? 0n) < this.cfg.minEth) throw new Error(`${step}: dejaría menos de ${ethers.formatEther(this.cfg.minEth)} ETH`);
+    const r = await this.x.withSender((w) => w.sendTransaction({ ...tx, gasLimit }));
+    const rc = await this.provider.waitForTransaction(r.hash, 1, 180_000);
+    if (!rc || rc.status !== 1) throw new Error(`${step}: ${r.hash} ${rc ? "revertida" : "sin recibo"}`);
+    await this.note(`${step} · tx ${r.hash}`); this.s.actions++;
+    return rc;
+  }
+  args(o) {
+    return { usdcIn: 0n, borrowWeth: 0n, withdrawBtc: 0n, supplyBtc: 0n, removeLiquidity: 0n, newRange: false, tickLower: 0, tickUpper: 0, sellToken0: false, swapAmountIn: 0n, swapMinOut: 0n, repayFirst: false, close: false, deadline: this.dl(), ...o };
+  }
+
+  async tick() {
+    if (this.busy || !this.live) return;
+    this.busy = true;
+    try {
+      await this.ensureManager();
+      if (this.cfg.close && this.s.tokenId && !this.s.runs[`close:${this.cfg.close}`]?.done) { await this.closeAll(this.cfg.close); return; }
+      if (this.cfg.tag && !this.s.runs[this.cfg.tag]?.done && !this.s.tokenId) await this.open(this.cfg.tag);
+      if (this.s.tokenId) await this.monitor();
+    } finally { this.busy = false; await this.save().catch(() => {}); }
+  }
+
+  // ---------------------------------------------------------------- lecturas
+  async prices() {
+    const e = await this.c(NLP.ETHUSD_POOL).slot0(), s = await this.c(NLP.POOL).slot0();
+    const se = Number(e.sqrtPriceX96) / 2 ** 96, sp = Number(s.sqrtPriceX96) / 2 ** 96;
+    const eth = se * se * 1e12, px = sp * sp; // px = cbBTC crudo por WETH crudo
+    return { eth, btc: eth / (px * 1e10), px, sqrtP: sp, tick: Number(s.tick) };
+  }
+  async read(id = this.s.tokenId) {
+    const m = this.s.manager, acct = this.s.account, pr = await this.prices();
+    const arc = this.c(acct);
+    const [debt, arcColl, arcUsed, arcLiq, xa, dW, aB, aU] = await Promise.all([
+      this.c(NLP3.LENDER).getOpenPosition(acct), arc.getCollateralValue(), arc.getUsedMargin(), arc.getLiquidationValue(),
+      this.c(NLP3.XPOOL).getUserAccountData(m), this.c(NLP3.DEBT_WETH).balanceOf(m), this.c(NLP3.A_CBBTC).balanceOf(m), this.c(NLP3.A_USDC).balanceOf(m),
+    ]);
+    const pos = id ? await this.c(NLP.NPM).positions(id) : null;
+    const am = pos ? amountsFor(Number(pos.liquidity), pr.sqrtP, Number(pos.tickLower), Number(pos.tickUpper)) : { a0: 0, a1: 0 };
+    const f = id ? await this.pendingFees(id).catch(() => null) : null;
+    const feesUsd = f ? Number(f[0]) / 1e18 * pr.eth + Number(f[1]) / 1e8 * pr.btc : null;
+    const lp = am.a0 / 1e18 * pr.eth + am.a1 / 1e8 * pr.btc;
+    const xColl = Number(xa.totalCollateralBase) / 1e8, xDebt = Number(xa.totalDebtBase) / 1e8, xLt = Number(xa.currentLiquidationThreshold) / 1e4;
+    const h = {
+      arc: Number(arcUsed) > 0 ? Number(arcLiq) / Number(arcUsed) : Infinity, // < 1: liquidable
+      arcOpen: Number(arcUsed) > 0 ? Number(arcColl) / Number(arcUsed) : Infinity, // < 1: Arcadia ya no presta
+      xlend: xa.totalDebtBase > 0n ? Number(xa.healthFactor) / 1e18 : Infinity,
+    };
+    const net = netExposure3({ a0: am.a0, a1: am.a1, dW: Number(dW), aB: Number(aB), debt: Number(debt), eth: pr.eth, btc: pr.btc });
+    const equity = lp + (feesUsd ?? 0) - Number(debt) / 1e8 * pr.btc - Number(dW) / 1e18 * pr.eth + Number(aB) / 1e8 * pr.btc + Number(aU) / 1e6;
+    const inRange = pos ? pr.tick >= Number(pos.tickLower) && pr.tick < Number(pos.tickUpper) : false;
+    return { pr, pos, am, feesUsd, lp, debt, dW, aB, aU: Number(aU) / 1e6, arcColl: Number(arcColl), arcUsed: Number(arcUsed), arcLiq: Number(arcLiq), xColl, xDebt, xCollLt: xColl * xLt, h, net, equity, inRange, btc: pr.btc };
+  }
+  /** Comisiones por cobrar: collect simulado desde la cuenta de Arcadia (dueña del NFT). */
+  async pendingFees(id) {
+    return this.provider.call({ from: this.s.account, to: NLP.NPM, data: I.encodeFunctionData("collect", [{ tokenId: id, recipient: this.s.account, amount0Max: MAX128, amount1Max: MAX128 }]) }).then((d) => I.decodeFunctionResult("collect", d));
+  }
+
+  // ---------------------------------------------------------------- contrato
+  async ensureManager() {
+    if (this.s.manager || (this.s.managerTries ?? 0) >= 3 || !this.cfg.tag) return;
+    try {
+      const salt = Math.floor(Date.now() / 1000) % 2 ** 32;
+      const args = [this.me, NLP.NPM, NLP.MORPHO, NLP.ROUTER, NLP3.XPOOL, NLP3.FACTORY, NLP3.LENDER, NLP.USDC, NLP.WETH, NLP.CBBTC, NLP.FEE, NLP3.DEBT_WETH, salt];
+      const rc = await this.send("despliegue NeutralLpManagerV3 (crea la cuenta de margen de Arcadia)", { data: ART.bytecode + M.encodeDeploy(args).slice(2) });
+      this.s.manager = rc.contractAddress;
+      this.s.account = await new ethers.Contract(rc.contractAddress, ART.abi, this.provider).account();
+      this.s.managerVer = ART.version; await this.save();
+      await this.note(`contrato NeutralLpManagerV3 (${ART.version}) en ${rc.contractAddress} · cuenta Arcadia ${this.s.account}`);
+    } catch (e) { this.s.managerTries = (this.s.managerTries ?? 0) + 1; await this.note(`despliegue falló (${this.s.managerTries}/3) · ${(e.shortMessage || e.message).slice(0, 160)}`); }
+  }
+
+  async open(tag) {
+    const run = (this.s.runs[tag] ??= { tries: 0 });
+    if (!this.s.manager || run.tries >= 3) return;
+    const have = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6;
+    const C = have >= this.cfg.usd ? this.cfg.usd : have >= this.cfg.usd * 0.97 ? Math.floor(have * 100) / 100 : this.cfg.usd;
+    if (have < C) { if (!run.waitNoted) { run.waitNoted = true; await this.note(`apertura ${tag}: esperando fondeo · USDC en wallet $${have.toFixed(2)} de $${C}`); } return; }
+    run.tries++;
+    try {
+      const pr = await this.prices();
+      const { lower, upper } = rangeTicks(pr.tick, this.cfg.rangePct, NLP.SPACING);
+      const w0 = token0Share(pr.sqrtP, lower, upper);
+      const z = sizing3(C, w0, this.cfg.k, this.cfg.xlendTarget);
+      const usdcIn = BigInt(Math.round(C * 1e6));
+      const borrowWeth = BigInt(Math.floor(z.W / pr.eth * 1e18)), supplyBtc = BigInt(Math.floor(z.E / pr.btc * 1e8));
+      const flash = BigInt(Math.floor(z.D / pr.btc * 1e8 * 1.01));
+      if ((await this.c(NLP.USDC).allowance(this.me, this.s.manager)) < usdcIn) await this.send("approve USDC → NeutralLpManagerV3", { to: NLP.USDC, data: I.encodeFunctionData("approve", [this.s.manager, usdcIn]) });
+      await this.note(`apertura ${tag}: $${C} propios · LP $${z.V.toFixed(2)} (${z.lev.toFixed(2)} veces, WETH ${(w0 * 100).toFixed(0)} %) rango ticks [${lower}, ${upper}] ±${this.cfg.rangePct} % · XLend: deuda WETH $${z.W.toFixed(2)}, colateral USDC $${C} + cbBTC $${z.E.toFixed(2)} · Arcadia: deuda cbBTC $${z.D.toFixed(2)}`);
+      await this.send(`apertura ${tag}: flash cbBTC → XLend → WETH → LP → Arcadia → préstamo cbBTC`, this.mgr("rebuild", [this.args({ usdcIn, borrowWeth, supplyBtc, newRange: true, tickLower: lower, tickUpper: upper }), flash]));
+      this.s.tokenId = (await new ethers.Contract(this.s.manager, ART.abi, this.provider).tokenId()).toString();
+      run.done = true; this.s.openedAt = Date.now(); this.s.nftSince = Date.now();
+      this.s.entry = { usd: C, eth: pr.eth, btc: pr.btc, V: z.V, t: Date.now() };
+      await this.save();
+      const r = await this.read();
+      await this.note(`abierta #${this.s.tokenId} · LP $${r.lp.toFixed(2)} · Arcadia deuda $${(Number(r.debt) / 1e8 * r.btc).toFixed(2)} salud ${r.h.arc.toFixed(3)} · XLend salud ${r.h.xlend.toFixed(3)} · neto ETH $${r.net.eth.toFixed(2)} BTC $${r.net.btc.toFixed(2)} · capital $${r.equity.toFixed(2)}`);
+    } catch (e) { await this.note(`apertura ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 200)}`); }
+  }
+
+  async monitor() {
+    const r = await this.read(), cfg = this.cfg;
+    trackCapital(this.s);
+    this.s.last = { t: Date.now(), arc: r.h.arc, arcOpen: r.h.arcOpen, xlend: r.h.xlend, lp: r.lp, debtUsd: Number(r.debt) / 1e8 * r.btc, dWUsd: Number(r.dW) / 1e18 * r.pr.eth, aBUsd: Number(r.aB) / 1e8 * r.btc, aU: r.aU, fees: r.feesUsd, net: r.net, equity: r.equity, eth: r.pr.eth, btc: r.btc, inRange: r.inRange, tick: r.pr.tick };
+    this.s.minArc = Math.min(this.s.minArc ?? Infinity, r.h.arc); this.s.minXlend = Math.min(this.s.minXlend ?? Infinity, r.h.xlend);
+    if (Date.now() - this.lastLine > 30 * 60_000) { this.lastLine = Date.now(); console.log(`${new Date().toISOString()} ${this.line()}`); }
+
+    // 1) saludes: traspasos de cbBTC entre los dos lados (no cambian la exposición)
+    if (r.h.arc < cfg.arcTrigger) {
+      const amt = xlendToArcadiaSat(r, cfg.arcTarget, cfg.xlendFloor);
+      if (amt * r.btc / 1e8 >= 0.5) { await this.send(`salud Arcadia ${r.h.arc.toFixed(3)} → $${(amt * r.btc / 1e8).toFixed(2)} de cbBTC de XLend a Arcadia`, this.mgr("xlendToArcadia", [BigInt(amt)])); this.s.transfers++; return; }
+    }
+    if (r.h.xlend < cfg.xlendTrigger) {
+      const amt = arcadiaToXlendSat(r, cfg.xlendTarget, cfg.arcFloor);
+      if (amt * r.btc / 1e8 >= 0.5) { await this.send(`salud XLend ${r.h.xlend.toFixed(3)} → $${(amt * r.btc / 1e8).toFixed(2)} de cbBTC de Arcadia a XLend`, this.mgr("arcadiaToXlend", [BigInt(amt)])); this.s.transfers++; return; }
+    }
+    if (Math.min(r.h.arc, r.h.xlend) < cfg.emergency) { await this.deleverage(r, 0.25, `salud baja (Arcadia ${r.h.arc.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})`); return; }
+
+    // 2) rango
+    if (!r.inRange) {
+      if (!this.s.outSince) { this.s.outSince = Date.now(); await this.note(`fuera de rango (tick ${r.pr.tick}, rango [${r.pos.tickLower}, ${r.pos.tickUpper}]) · espera ${cfg.outMin} min`); }
+    } else if (this.s.outSince) { await this.note(`volvió al rango tras ${((Date.now() - this.s.outSince) / 60_000).toFixed(0)} min · sin re-centrar`); this.s.outSince = null; }
+    if (!r.inRange && recenterDue(false, this.s.outSince, Date.now(), cfg.outMin) && Date.now() - (this.s.lastRecenter ?? 0) > cfg.cooldownMin * 60_000) { await this.recenter(r); return; }
+    // 3) depósito periódico
+    if (cfg.addUsd > 0 && r.inRange && Date.now() - (this.s.addAt ?? this.s.openedAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
+  }
+
+  /** Re-centra: deja el inventario neutral (WETH = deuda WETH) y acuña el rango nuevo; las comisiones quedan dentro. */
+  async recenter(r) {
+    const id = this.s.tokenId, cfg = this.cfg;
+    this.s.lastRecenter = Date.now();
+    try {
+      const fees = await this.pendingFees(id).catch(() => [0n, 0n]);
+      const x0 = r.am.a0 + Number(fees[0]);
+      const { lower, upper } = rangeTicks(r.pr.tick, cfg.rangePct, NLP.SPACING);
+      const sw = neutralSwap({ x0, dW: Number(r.dW), px: r.pr.px }, cfg.slipBps);
+      const flash = r.debt * 1003n / 1000n + 10n;
+      const tx = this.mgr("rebuild", [this.args({ newRange: true, tickLower: lower, tickUpper: upper, sellToken0: sw.sellToken0, swapAmountIn: sw.amountIn, swapMinOut: sw.minOut }), flash]);
+      const rc = await this.send(`re-centra #${id} → ticks [${lower}, ${upper}]`, tx);
+      const nid = (await new ethers.Contract(this.s.manager, ART.abi, this.provider).tokenId()).toString();
+      this.s.history = [...(this.s.history ?? []), { t: Date.now(), from: id, to: nid }].slice(-50);
+      recordCollected(this.s, { from: id, rc, eth: r.pr.eth, btc: r.btc });
+      this.s.tokenId = nid; this.s.recenters++; this.s.outSince = null;
+      await this.save();
+      const n = await this.read();
+      await this.note(`re-centrado: nueva #${nid} · salud Arcadia ${n.h.arc.toFixed(3)} XLend ${n.h.xlend.toFixed(3)} · neto ETH $${n.net.eth.toFixed(2)} BTC $${n.net.btc.toFixed(2)} · capital $${n.equity.toFixed(2)}`);
+    } catch (e) { await this.note(`re-centrado falló · ${(e.shortMessage || e.message).slice(0, 180)} · reintenta tras el enfriamiento`); }
+  }
+
+  /** Depósito periódico: USDC de la wallet → XLend, más deuda WETH y cbBTC en la misma proporción, más liquidez en el mismo NFT. */
+  async addCapital(r) {
+    const cfg = this.cfg, now = Date.now();
+    if (now - (this.s.lastAddTry ?? 0) < 30 * 60_000) return;
+    this.s.lastAddTry = now;
+    const have = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6, C = Math.min(cfg.addUsd, have);
+    if (C < Math.min(cfg.addMinUsd, cfg.addUsd)) return;
+    try {
+      const w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper));
+      const z = sizing3(C, w0, cfg.k, cfg.xlendTarget);
+      const usdcIn = BigInt(Math.floor(C * 1e6));
+      if ((await this.c(NLP.USDC).allowance(this.me, this.s.manager)) < usdcIn) await this.send("approve USDC → NeutralLpManagerV3", { to: NLP.USDC, data: I.encodeFunctionData("approve", [this.s.manager, usdcIn]) });
+      const flash = r.debt * 1003n / 1000n + BigInt(Math.floor(z.D / r.btc * 1e8 * 1.01));
+      const tx = this.mgr("rebuild", [this.args({ usdcIn, borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)), supplyBtc: BigInt(Math.floor(z.E / r.btc * 1e8)) }), flash]);
+      const rc = await this.send(`depósito de $${C.toFixed(2)} → LP +$${z.V.toFixed(2)}`, tx);
+      recordCollected(this.s, { from: this.s.tokenId, rc, eth: r.pr.eth, btc: r.btc });
+      trackCapital(this.s);
+      this.s.addAt = Date.now(); this.s.deposits = (this.s.deposits ?? 0) + 1; this.s.depositedUsd = (this.s.depositedUsd ?? 0) + C;
+      if (this.s.entry) this.s.entry.usd = +(this.s.entry.usd + C).toFixed(2);
+      await this.save();
+    } catch (e) { await this.note(`depósito falló · ${(e.shortMessage || e.message).slice(0, 180)}`); }
+  }
+
+  /** Reduce todo en proporción `frac`: retira esa parte de la liquidez (el WETH repaga XLend) y del cbBTC de XLend (repaga Arcadia). */
+  async deleverage(r, frac, why) {
+    const liq = BigInt(Math.floor(Number(r.pos.liquidity) * frac));
+    for (const k of [1, 0.8, 0.5]) {
+      const tx = this.mgr("rebuild", [this.args({ removeLiquidity: liq, repayFirst: true, withdrawBtc: BigInt(Math.floor(Number(r.aB) * frac * k)) }), r.debt * 1003n / 1000n + 10n]);
+      try { await this.sim(tx); } catch { continue; }
+      await this.send(`${why}: desapalanca ${(frac * 100).toFixed(0)} % con flashloan`, tx); this.s.deleverages++; return true;
+    }
+    await this.note(`${why}: el desapalancamiento no simuló`); return false;
+  }
+
+  /** Cierra todo: compra el cbBTC que falte con USDC de XLend, repaga Arcadia con el cbBTC del LP y de XLend, el WETH repaga XLend,
+   *  polvo de WETH con USDC, retira el USDC y manda todo a la wallet. */
+  async closeAll(tag) {
+    const run = (this.s.runs[`close:${tag}`] ??= { tries: 0 });
+    if (run.tries >= 3) return; run.tries++;
+    try {
+      const r = await this.read(), id = this.s.tokenId, m = this.s.manager;
+      const fees = await this.pendingFees(id).catch(() => [0n, 0n]);
+      const usdcBefore = await this.c(NLP.USDC).balanceOf(this.me);
+      const need = Number(r.debt) * 1.003 - (r.am.a1 + Number(fees[1]) + Number(r.aB));
+      if (need > 0) await this.send(`cierre ${tag}: compra ${(need / 1e8).toFixed(8)} cbBTC con USDC de XLend y repaga Arcadia`, this.mgr("trimDebt", [NLP.CBBTC, BigInt(Math.ceil((need / 1e8 * r.btc * 1.03 + 0.05) * 1e6)), 0n]));
+      const debt = await this.c(NLP3.LENDER).getOpenPosition(this.s.account);
+      await this.send(`cierre ${tag}: repaga Arcadia, cierra el LP, el WETH repaga XLend`, this.mgr("rebuild", [this.args({ close: true, withdrawBtc: MAXU }), debt * 1002n / 1000n + 10n]));
+      recordCollected(this.s, { from: id, rc: { logs: [] }, eth: r.pr.eth, btc: r.btc });
+      for (let i = 0; i < 2; i++) {
+        const d = Number(await this.c(NLP3.DEBT_WETH).balanceOf(m)) / 1e18;
+        if (d <= 0) break;
+        const usd = d * r.pr.eth * 1.02 + 0.05;
+        await this.send(`cierre ${tag}: compra ${d.toFixed(8)} WETH con $${usd.toFixed(2)} de USDC de XLend y repaga`, this.mgr("trimDebt", [NLP.WETH, BigInt(Math.ceil(usd * 1e6)), 0n]));
+      }
+      if ((await this.c(NLP3.A_CBBTC).balanceOf(m)) > 0n) await this.send(`cierre ${tag}: resto del cbBTC de XLend`, this.mgr("xlendWithdraw", [NLP.CBBTC, MAXU]));
+      if ((await this.c(NLP3.A_USDC).balanceOf(m)) > 0n) await this.send(`cierre ${tag}: USDC de XLend`, this.mgr("xlendWithdraw", [NLP.USDC, MAXU]));
+      for (const t of [NLP.USDC, NLP.WETH, NLP.CBBTC]) if ((await this.c(t).balanceOf(m)) > 0n) await this.send(`cierre ${tag}: saldo a la wallet`, this.mgr("sweep", [t, 0n]));
+      run.done = true; this.s.history = [...(this.s.history ?? []), { t: Date.now(), from: id, to: null, why: "cierre" }].slice(-50); this.s.tokenId = null;
+      const ret = Number((await this.c(NLP.USDC).balanceOf(this.me)) - usdcBefore) / 1e6;
+      await this.note(`cerrada · USDC devuelto $${ret.toFixed(2)} (capital antes de cerrar $${r.equity.toFixed(2)}) · WETH y cbBTC sobrantes en la wallet`);
+    } catch (e) { await this.note(`cierre ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 180)}`); }
+  }
+
+  line() {
+    const l = this.s.last; if (!l) return `lp-neutral3: ${this.s.tokenId ? `#${this.s.tokenId}` : "sin posición"}`;
+    const e = this.s.entry;
+    const days = (Date.now() - (this.s.openedAt ?? Date.now())) / 86400_000, avg = avgCapital(this.s);
+    const gain = e ? l.equity - e.usd : 0;
+    return `lp-neutral3: #${this.s.tokenId} · LP $${l.lp.toFixed(2)} ${l.inRange ? "en rango" : "FUERA de rango"} · Arcadia deuda $${l.debtUsd.toFixed(2)} salud ${l.arc.toFixed(3)} (abrir ${l.arcOpen.toFixed(3)}) · XLend colateral USDC $${l.aU.toFixed(2)} + cbBTC $${l.aBUsd.toFixed(2)} deuda WETH $${l.dWUsd.toFixed(2)} salud ${l.xlend.toFixed(3)} · neto ETH $${l.net.eth.toFixed(2)} BTC $${l.net.btc.toFixed(2)}${l.fees != null ? ` · comisiones por cobrar $${l.fees.toFixed(3)} · cobradas $${(this.s.feesCollectedUsd ?? 0).toFixed(3)}` : ""} · capital $${l.equity.toFixed(2)}${e ? ` (depositado $${e.usd}, ${gain >= 0 ? "+" : "−"}$${Math.abs(gain).toFixed(2)} en ${days.toFixed(1)} d; capital promedio $${avg.toFixed(2)})` : ""} · ETH $${l.eth.toFixed(0)} BTC $${l.btc.toFixed(0)} · re-centrados ${this.s.recenters} traspasos ${this.s.transfers} desapalancamientos ${this.s.deleverages}`;
+  }
+  view() { return { ready: true, manager: this.s.manager, account: this.s.account, tokenId: this.s.tokenId, entry: this.s.entry, last: this.s.last, minArc: this.s.minArc, minXlend: this.s.minXlend, recenters: this.s.recenters, transfers: this.s.transfers, deleverages: this.s.deleverages, events: this.s.events.slice(0, 30), line: this.line(), cfg: { ...this.cfg, minEth: this.cfg.minEth.toString() } }; }
+}
