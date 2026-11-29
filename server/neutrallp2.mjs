@@ -20,7 +20,7 @@
 //   Cierre: NLP2_CLOSE=<etiqueta>. Cada transacción se simula con eth_call antes de enviarse.
 import fs from "node:fs";
 import { ethers } from "ethers";
-import { rangeTicks, amountsFor, recenterDue, rebalanceSwap } from "./revertloan.mjs";
+import { rangeTicks, amountsFor, recenterDue, rebalanceSwap, rangeWidthOff } from "./revertloan.mjs";
 import { owedFromLog } from "./mirrorfund.mjs";
 import { NLP, openSizing, token0Share, recordCollected, feeTotals, feeText, lpAtPool, baseText, compoundSizing, afterCompound, COMPOUND_HAIRCUT, trackCapital, avgCapital } from "./neutrallp.mjs";
 
@@ -329,6 +329,12 @@ export class NeutralLp2 {
     } else if (this.s.outSince) { await this.note(`volvió al rango tras ${((Date.now() - this.s.outSince) / 60_000).toFixed(0)} min · sin re-centrar`); this.s.outSince = null; }
     const due = !r.inRange && recenterDue(false, this.s.outSince, Date.now(), cfg.outMin);
     if (due && Date.now() - (this.s.lastRecenter ?? 0) > cfg.cooldownMin * 60_000) await this.recenter(r);
+    // 2b) ancho del rango distinto del pedido (cambió NLP2_RANGE_PCT): re-centra al ancho nuevo, en rango y con el mismo enfriamiento
+    else if (r.inRange && rangeWidthOff(Number(r.pos.tickLower), Number(r.pos.tickUpper), cfg.rangePct) && Date.now() - (this.s.lastRecenter ?? 0) > cfg.cooldownMin * 60_000) {
+      const lo = Number(r.pos.tickLower), hi = Number(r.pos.tickUpper);
+      await this.note(`ancho del rango [${lo}, ${hi}] (≈ ±${((1.0001 ** ((hi - lo) / 2) - 1) * 100).toFixed(1)} %) distinto del pedido ±${cfg.rangePct} % → re-centra al ancho nuevo`);
+      await this.recenter(r);
+    }
     // 3) ganancia realizada: comisiones por cobrar ≥ umbral → cobra y re-apalanca
     else if (cfg.addUsd > 0 && r.inRange && r.feesUsd != null && Date.now() - (this.s.addAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
     else if (cfg.compoundUsd > 0 && r.inRange && r.feesUsd != null && r.feesUsd >= cfg.compoundUsd) await this.compound(r);
