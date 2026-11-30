@@ -283,6 +283,8 @@ export class NeutralLp3 {
       await this.note(`ancho del rango [${lo}, ${hi}] (≈ ±${((1.0001 ** ((hi - lo) / 2) - 1) * 100).toFixed(1)} %) distinto del pedido ±${cfg.rangePct} % → re-centra al ancho nuevo`);
       await this.recenter(r); return;
     }
+    // 2c) con NLP_ADD_TO=arcadia: ensayo del depósito del día contra el estado real, una vez por arranque (solo lectura)
+    if (!this.rehearsed && r.inRange && String(process.env.NLP_ADD_TO ?? "").trim().toLowerCase() === "arcadia") { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
     // 3) depósito periódico
     if (cfg.addUsd > 0 && r.inRange && Date.now() - (this.s.addAt ?? this.s.openedAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
   }
@@ -316,6 +318,12 @@ export class NeutralLp3 {
     this.s.lastAddTry = now;
     const have = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6, C = Math.min(cfg.addUsd, have);
     if (C < Math.min(cfg.addMinUsd, cfg.addUsd)) return;
+    await this.addUsdc(r, C);
+  }
+
+  /** Núcleo del depósito de C USD (USDC de la wallet): mismas proporciones que la apertura, sobre el mismo NFT. true = hecho. */
+  async addUsdc(r, C) {
+    const cfg = this.cfg;
     try {
       const w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper));
       const z = sizing3(C, w0, cfg.k, cfg.xlendTarget);
@@ -329,7 +337,47 @@ export class NeutralLp3 {
       this.s.addAt = Date.now(); this.s.deposits = (this.s.deposits ?? 0) + 1; this.s.depositedUsd = (this.s.depositedUsd ?? 0) + C;
       if (this.s.entry) this.s.entry.usd = +(this.s.entry.usd + C).toFixed(2);
       await this.save();
-    } catch (e) { await this.note(`depósito falló · ${(e.shortMessage || e.message).slice(0, 180)}`); }
+      const n = await this.read().catch(() => null);
+      await this.note(`depósito ${this.s.deposits} hecho: $${C.toFixed(2)} · depositado en total $${this.s.entry?.usd} · antes: LP $${r.lp.toFixed(2)} salud Arcadia ${r.h.arc.toFixed(3)} XLend ${r.h.xlend.toFixed(3)} capital $${r.equity.toFixed(2)}${n ? ` · después: LP $${n.lp.toFixed(2)} salud Arcadia ${n.h.arc.toFixed(3)} XLend ${n.h.xlend.toFixed(3)} capital $${n.equity.toFixed(2)} · neto ETH $${n.net.eth.toFixed(2)} BTC $${n.net.btc.toFixed(2)}` : ""}`);
+      return true;
+    } catch (e) { await this.note(`depósito falló · ${(e.shortMessage || e.message).slice(0, 180)}`); return false; }
+  }
+
+  /** Ensayo del depósito (eth_call, no envía nada): simula la misma transacción con USDC y permiso prestados por state override
+   *  (USDC de Base, FiatToken: saldos en la ranura 9, permisos en la 10). Deja en los logs si el depósito del día va a simular. */
+  async rehearseDeposit(r, C) {
+    try {
+      const cfg = this.cfg, w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper)), z = sizing3(C, w0, cfg.k, cfg.xlendTarget);
+      const usdcIn = BigInt(Math.floor(C * 1e6)), flash = r.debt * 1003n / 1000n + BigInt(Math.floor(z.D / r.btc * 1e8 * 1.01));
+      const tx = this.mgr("rebuild", [this.args({ usdcIn, borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)), supplyBtc: BigInt(Math.floor(z.E / r.btc * 1e8)) }), flash]);
+      const A = ethers.AbiCoder.defaultAbiCoder(), k = ethers.keccak256, v = ethers.zeroPadValue(ethers.toBeHex(usdcIn * 2n), 32);
+      const balSlot = k(A.encode(["address", "uint256"], [this.me, 9])), alSlot = k(A.encode(["address", "bytes32"], [this.s.manager, k(A.encode(["address", "uint256"], [this.me, 10]))]));
+      const ov = { [NLP.USDC]: { stateDiff: { [balSlot]: v, [alSlot]: v } } };
+      const seen = BigInt(await this.provider.send("eth_call", [{ to: NLP.USDC, data: I.encodeFunctionData("allowance", [this.me, this.s.manager]) }, "latest", ov]));
+      if (seen < usdcIn) { await this.note(`ensayo del depósito de $${C}: no disponible (este RPC no aplicó el state override)`); return null; }
+      await this.provider.send("eth_call", [{ from: this.me, ...tx }, "latest", ov]);
+      await this.note(`ensayo del depósito de $${C}: SIMULA BIEN contra el estado real (LP +$${z.V.toFixed(2)} · deuda WETH +$${z.W.toFixed(2)} · cbBTC a XLend +$${z.E.toFixed(2)} · deuda Arcadia +$${z.D.toFixed(2)}) · no se envió nada`);
+      return true;
+    } catch (e) { await this.note(`ensayo del depósito de $${C}: NO SIMULA · ${(e.info?.error?.message || e.shortMessage || e.message || String(e)).slice(0, 180)} · no se envió nada`); return false; }
+  }
+
+  /** Depósito del día dirigido a la arcadia (NLP_ADD_TO=arcadia; lo llama lp-neutral2, que lleva el calendario y el fondeo).
+   *  { ok, usd } si entró; { ok: false, why, fatal? } si no (fatal: la arcadia no puede recibir y el depósito va a la espejo). */
+  async depositFromWallet(usd) {
+    if (!this.live || !this.s?.tokenId || !this.s?.manager) return { ok: false, why: "la arcadia no tiene posición abierta" };
+    if (this.busy) return { ok: false, why: "la arcadia está ocupada" };
+    this.busy = true;
+    try {
+      const r = await this.read(), cfg = this.cfg;
+      if (!r.inRange) return { ok: false, why: "la arcadia está fuera de rango" };
+      // con una salud bajo su disparador primero toca el traspaso de cbBTC del monitor; el depósito espera
+      if (r.h.arc < cfg.arcTrigger || r.h.xlend < cfg.xlendTrigger) return { ok: false, why: `las saludes de la arcadia están bajo su disparador (Arcadia ${r.h.arc.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})` };
+      const inWallet = Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6, amount = Math.floor(Math.min(usd, inWallet) * 1e6) / 1e6;
+      if (!(amount >= 1)) return { ok: false, why: `USDC en la wallet $${inWallet.toFixed(2)}` };
+      const ok = await this.addUsdc(r, amount);
+      return ok ? { ok: true, usd: amount } : { ok: false, why: "el depósito a la arcadia no simuló o falló" };
+    } catch (e) { return { ok: false, why: (e.shortMessage || e.message || String(e)).slice(0, 160) }; }
+    finally { this.busy = false; await this.save().catch(() => {}); }
   }
 
   /** Reduce todo en proporción `frac`: retira esa parte de la liquidez (el WETH repaga XLend) y del cbBTC de XLend (repaga Arcadia). */
