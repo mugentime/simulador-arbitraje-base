@@ -288,7 +288,7 @@ export class NeutralLp3 {
     }
     // 2b') una vez por arranque: ¿Arcadia todavía le presta a esta cuenta? (eth_call de un traspaso de 1 sat; no envía nada).
     // Sin préstamo nuevo no hay re-centrado, ni traspaso a XLend, ni depósito: solo se puede repagar o cerrar.
-    if (!this.borrowChecked) { this.borrowChecked = true; await this.checkBorrow(); }
+    if (!this.borrowChecked) { this.borrowChecked = true; const ok = await this.checkBorrow(); if (!ok) await this.arcadiaDiag().catch((e) => this.note(`diagnóstico Arcadia: error ${(e.shortMessage || e.message || String(e)).slice(0, 140)}`)); }
     // 2c) con NLP_ADD_TO=arcadia: ensayo del depósito del día contra el estado real, una vez por arranque (solo lectura)
     if (!this.rehearsed && r.inRange && String(process.env.NLP_ADD_TO ?? "").trim().toLowerCase() === "arcadia") { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
     // 3) depósito periódico
@@ -347,6 +347,28 @@ export class NeutralLp3 {
       await this.note(`depósito ${this.s.deposits} hecho: $${C.toFixed(2)} · depositado en total $${this.s.entry?.usd} · antes: LP $${r.lp.toFixed(2)} salud Arcadia ${r.h.arc.toFixed(3)} XLend ${r.h.xlend.toFixed(3)} capital $${r.equity.toFixed(2)}${n ? ` · después: LP $${n.lp.toFixed(2)} salud Arcadia ${n.h.arc.toFixed(3)} XLend ${n.h.xlend.toFixed(3)} capital $${n.equity.toFixed(2)} · neto ETH $${n.net.eth.toFixed(2)} BTC $${n.net.btc.toFixed(2)}` : ""}`);
       return true;
     } catch (e) { await this.note(`depósito falló · ${(e.shortMessage || e.message).slice(0, 180)}`); return false; }
+  }
+
+  /** Diagnóstico de solo lectura cuando Arcadia no presta: versión de la cuenta, versiones que acepta la alberca, última versión
+   *  de la fábrica, versiones bloqueadas y pausas. Cada lectura es independiente: la que no exista en el contrato sale como "?". */
+  async arcadiaDiag() {
+    const D = new ethers.Interface([
+      "function ACCOUNT_VERSION() view returns (uint256)", "function creditor() view returns (address)", "function owner() view returns (address)", "function registry() view returns (address)",
+      "function latestAccountVersion() view returns (uint88)", "function accountVersionBlocked(uint256) view returns (bool)", "function versionRoot() view returns (bytes32)",
+      "function versionInformation(uint256) view returns (address registry, address implementation, bytes data)",
+      "function isValidVersion(uint256) view returns (bool)", "function borrowPaused() view returns (bool)", "function repayPaused() view returns (bool)", "function withdrawPaused() view returns (bool)", "function depositPaused() view returns (bool)", "function liquidationPaused() view returns (bool)",
+      "function pauseTimestamp() view returns (uint96)", "function totalLiquidity() view returns (uint256)", "function totalDebt() view returns (uint256)", "function accountIndex(address) view returns (uint256)", "function isAccount(address) view returns (bool)",
+    ]);
+    const q = async (to, fn, args = []) => { try { const out = D.decodeFunctionResult(fn, await this.provider.call({ to, data: D.encodeFunctionData(fn, args) })); return out.length === 1 ? String(out[0]) : out.map(String).join("/").slice(0, 100); } catch (e) { return `?(${String(e?.data ?? "").slice(0, 10) || (e.shortMessage || e.message || "").slice(0, 30)})`; } };
+    const acct = this.s.account, F = NLP3.FACTORY, L = NLP3.LENDER;
+    const [ver, cred, own, reg, latest, root, isAcc, idx] = await Promise.all([q(acct, "ACCOUNT_VERSION"), q(acct, "creditor"), q(acct, "owner"), q(acct, "registry"), q(F, "latestAccountVersion"), q(F, "versionRoot"), q(F, "isAccount", [acct]), q(F, "accountIndex", [acct])]);
+    await this.note(`diagnóstico Arcadia 1/3 · cuenta ${acct}: versión ${ver} · acreedor ${cred} (alberca esperada ${L}) · dueño ${own} (contrato ${this.s.manager}) · registro ${reg} · fábrica: última versión ${latest} · es cuenta ${isAcc} · índice ${idx} · raíz de versiones ${root}`);
+    const vs = [1, 2, 3, 4, 5, 6];
+    const valid = await Promise.all(vs.map((v) => q(L, "isValidVersion", [v]))), blocked = await Promise.all(vs.map((v) => q(F, "accountVersionBlocked", [v]))), info = await Promise.all(vs.map((v) => q(F, "versionInformation", [v])));
+    await this.note(`diagnóstico Arcadia 2/3 · la alberca acepta: ${vs.map((v, i) => `v${v}=${valid[i]}`).join(" ")} · bloqueadas en la fábrica: ${vs.map((v, i) => `v${v}=${blocked[i]}`).join(" ")}`);
+    await this.note(`diagnóstico Arcadia 2b/3 · versiones (registro/implementación): ${vs.map((v, i) => `v${v}=${info[i].split("/").slice(0, 2).join("/")}`).join(" · ")}`);
+    const [bp, rp, wp, dp, lp, pt, tl, td] = await Promise.all(["borrowPaused", "repayPaused", "withdrawPaused", "depositPaused", "liquidationPaused", "pauseTimestamp", "totalLiquidity", "totalDebt"].map((f) => q(L, f)));
+    await this.note(`diagnóstico Arcadia 3/3 · alberca cbBTC: préstamo pausado ${bp} · repago pausado ${rp} · retiro pausado ${wp} · depósito pausado ${dp} · liquidación pausada ${lp} · última pausa ${pt} · liquidez total ${tl} sat · deuda total ${td} sat`);
   }
 
   async checkBorrow() {
