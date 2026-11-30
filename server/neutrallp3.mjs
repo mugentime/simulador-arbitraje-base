@@ -160,7 +160,11 @@ export class NeutralLp3 {
     this.busy = true;
     try {
       await this.ensureManager();
-      if (this.cfg.close && this.s.tokenId && !this.s.runs[`close:${this.cfg.close}`]?.done) { await this.closeAll(this.cfg.close); return; }
+      if (this.cfg.close && this.s.tokenId && !this.s.runs[`close:${this.cfg.close}`]?.done) {
+        // cierre a medias (el LP ya salió y Arcadia quedó sin deuda, pero falta la deuda WETH de XLend): se termina por partes
+        if (this.s.runs[`close:${this.cfg.close}`]?.lpClosed || (this.s.runs[`close:${this.cfg.close}`]?.tries >= 1 && (await new ethers.Contract(this.s.manager, ART.abi, this.provider).tokenId()) === 0n)) { await this.finishClose(this.cfg.close); return; }
+        await this.closeAll(this.cfg.close); return;
+      }
       if (this.cfg.tag && !this.s.runs[this.cfg.tag]?.done && !this.s.tokenId) await this.open(this.cfg.tag);
       if (this.s.tokenId) await this.monitor();
     } finally { this.busy = false; await this.save().catch(() => {}); }
@@ -479,19 +483,57 @@ export class NeutralLp3 {
       const debt = await this.c(NLP3.LENDER).getOpenPosition(this.s.account);
       await this.send(`cierre ${tag}: repaga Arcadia, cierra el LP, el WETH repaga XLend`, this.mgr("rebuild", [this.args({ close: true, withdrawBtc: MAXU }), debt * 1002n / 1000n + 10n]));
       recordCollected(this.s, { from: id, rc: { logs: [] }, eth: r.pr.eth, btc: r.btc });
-      for (let i = 0; i < 2; i++) {
-        const d = Number(await this.c(NLP3.DEBT_WETH).balanceOf(m)) / 1e18;
-        if (d <= 0) break;
-        const usd = d * r.pr.eth * 1.02 + 0.05;
-        await this.send(`cierre ${tag}: compra ${d.toFixed(8)} WETH con $${usd.toFixed(2)} de USDC de XLend y repaga`, this.mgr("trimDebt", [NLP.WETH, BigInt(Math.ceil(usd * 1e6)), 0n]));
+      run.lpClosed = true; run.equityBefore = r.equity; await this.save();
+      await this.finishClose(tag);
+    } catch (e) { await this.note(`cierre ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 180)}`); }
+  }
+
+  /** Termina un cierre: con el LP ya fuera y Arcadia sin deuda, repaga la deuda WETH de XLend comprando WETH con el USDC del
+   *  colateral, por partes (cada retiro deja la salud de XLend ≥ 1.03: con el LP al borde del rango la deuda WETH que queda es
+   *  grande y no se puede sacar todo el USDC de una vez), luego saca el colateral, manda los saldos a la wallet y cambia el
+   *  cbBTC sobrante por USDC. Se puede repetir: cada vuelta lee el estado real. */
+  async finishClose(tag) {
+    const run = (this.s.runs[`close:${tag}`] ??= { tries: 0 }), m = this.s.manager, id = this.s.tokenId;
+    run.fin = (run.fin ?? 0) + 1;
+    if (run.fin > 12) { if (!run.finNoted) { run.finNoted = true; await this.note(`cierre ${tag}: no se pudo terminar en 12 vueltas · hace falta revisarlo a mano`); } return; }
+    try {
+      for (let i = 0; i < 12; i++) {
+        const pr = await this.prices();
+        const [dW, aU] = await Promise.all([this.c(NLP3.DEBT_WETH).balanceOf(m), this.c(NLP3.A_USDC).balanceOf(m)]);
+        if (dW === 0n) break;
+        const d = Number(dW) / 1e18 * pr.eth, U = Number(aU) / 1e6, full = d * 1.02 + 0.05, room = (U - 1.03 * d / NLP3.LT_USDC) * 0.95;
+        const u = Math.min(full, room);
+        if (!(u >= 0.3)) throw new Error(`deuda WETH $${d.toFixed(2)} con colateral USDC $${U.toFixed(2)}: no hay margen para repagar por partes`);
+        await this.send(`cierre ${tag}: compra WETH con $${u.toFixed(2)} de USDC de XLend y repaga (deuda WETH $${d.toFixed(2)}, colateral USDC $${U.toFixed(2)})`, this.mgr("trimDebt", [NLP.WETH, BigInt(Math.ceil(u * 1e6)), 0n]));
       }
+      if ((await this.c(NLP3.DEBT_WETH).balanceOf(m)) > 0n) throw new Error("queda deuda WETH en XLend tras 12 pasos");
       if ((await this.c(NLP3.A_CBBTC).balanceOf(m)) > 0n) await this.send(`cierre ${tag}: resto del cbBTC de XLend`, this.mgr("xlendWithdraw", [NLP.CBBTC, MAXU]));
       if ((await this.c(NLP3.A_USDC).balanceOf(m)) > 0n) await this.send(`cierre ${tag}: USDC de XLend`, this.mgr("xlendWithdraw", [NLP.USDC, MAXU]));
+      const usdcBefore = await this.c(NLP.USDC).balanceOf(this.me);
       for (const t of [NLP.USDC, NLP.WETH, NLP.CBBTC]) if ((await this.c(t).balanceOf(m)) > 0n) await this.send(`cierre ${tag}: saldo a la wallet`, this.mgr("sweep", [t, 0n]));
       run.done = true; this.s.history = [...(this.s.history ?? []), { t: Date.now(), from: id, to: null, why: "cierre" }].slice(-50); this.s.tokenId = null;
+      await this.save();
+      const sold = await this.sellLooseBtc(tag).catch(async (e) => { await this.note(`cierre ${tag}: el cbBTC sobrante se queda en la wallet · ${(e.shortMessage || e.message).slice(0, 140)}`); return 0; });
       const ret = Number((await this.c(NLP.USDC).balanceOf(this.me)) - usdcBefore) / 1e6;
-      await this.note(`cerrada · USDC devuelto $${ret.toFixed(2)} (capital antes de cerrar $${r.equity.toFixed(2)}) · WETH y cbBTC sobrantes en la wallet`);
-    } catch (e) { await this.note(`cierre ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 180)}`); }
+      await this.note(`cerrada · USDC devuelto a la wallet $${ret.toFixed(2)}${sold > 0 ? ` (incluye $${sold.toFixed(2)} del cbBTC sobrante)` : ""}${run.equityBefore ? ` · capital antes de cerrar $${run.equityBefore.toFixed(2)}` : ""} · USDC en la wallet $${(Number(await this.c(NLP.USDC).balanceOf(this.me)) / 1e6).toFixed(2)}`);
+    } catch (e) { await this.note(`cierre ${tag}: terminar falló (${run.fin}/12) · ${(e.shortMessage || e.message).slice(0, 180)} · reintenta`); }
+  }
+
+  /** Cambia por USDC el cbBTC suelto de la wallet (lo que sobra de un cierre con el LP fuera del centro). Devuelve los USD recibidos. */
+  async sellLooseBtc(tag) {
+    const bal = await this.c(NLP.CBBTC).balanceOf(this.me), pr = await this.prices(), usd = Number(bal) / 1e8 * pr.btc;
+    if (usd < 1) return 0;
+    const before = await this.c(NLP.USDC).balanceOf(this.me);
+    if ((await this.c(NLP.CBBTC).allowance(this.me, NLP.ROUTER)) < bal) await this.send("approve cbBTC → router", { to: NLP.CBBTC, data: I.encodeFunctionData("approve", [NLP.ROUTER, bal]) });
+    const R = new ethers.Interface(["function exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96)) payable returns (uint256)"]);
+    let last;
+    for (const fee of [500, 3000]) {
+      try {
+        await this.send(`cierre ${tag}: ${(Number(bal) / 1e8).toFixed(8)} cbBTC sobrante de la wallet → USDC (≈ $${usd.toFixed(2)}, pool ${fee / 1e4} %)`, { to: NLP.ROUTER, data: R.encodeFunctionData("exactInputSingle", [{ tokenIn: NLP.CBBTC, tokenOut: NLP.USDC, fee, recipient: this.me, amountIn: bal, amountOutMinimum: BigInt(Math.floor(usd * 0.99 * 1e6)), sqrtPriceLimitX96: 0n }]) });
+        return Number((await this.c(NLP.USDC).balanceOf(this.me)) - before) / 1e6;
+      } catch (e) { last = e; }
+    }
+    throw last;
   }
 
   line() {
