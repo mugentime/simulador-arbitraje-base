@@ -50,6 +50,9 @@ const MAX128 = (1n << 128n) - 1n;
 const MAXU = ethers.MaxUint256;
 const env = (k, d) => process.env[`NLP3_${k}`] ?? d;
 
+/** Errores de contratos ajenos que no están en el ABI propio. 0xa9146eeb: la alberca de Arcadia ya no acepta la versión de la cuenta. */
+const KNOWN_ERR = { "0xa9146eeb": "InvalidVersion() (la alberca de Arcadia ya no le presta a esta versión de cuenta)" };
+
 // ---------------------------------------------------------------- funciones puras (test-local/test_neutrallp3.mjs)
 /** Tamaño de la apertura o de un depósito de C USD. w0 = parte del LP en WETH; k = deuda Arcadia / LP; hx = salud de XLend buscada. */
 export function sizing3(C, w0, k = 0.78, hx = 1.09, ltU = NLP3.LT_USDC, ltB = NLP3.LT_BTC) {
@@ -283,6 +286,9 @@ export class NeutralLp3 {
       await this.note(`ancho del rango [${lo}, ${hi}] (≈ ±${((1.0001 ** ((hi - lo) / 2) - 1) * 100).toFixed(1)} %) distinto del pedido ±${cfg.rangePct} % → re-centra al ancho nuevo`);
       await this.recenter(r); return;
     }
+    // 2b') una vez por arranque: ¿Arcadia todavía le presta a esta cuenta? (eth_call de un traspaso de 1 sat; no envía nada).
+    // Sin préstamo nuevo no hay re-centrado, ni traspaso a XLend, ni depósito: solo se puede repagar o cerrar.
+    if (!this.borrowChecked) { this.borrowChecked = true; await this.checkBorrow(); }
     // 2c) con NLP_ADD_TO=arcadia: ensayo del depósito del día contra el estado real, una vez por arranque (solo lectura)
     if (!this.rehearsed && r.inRange && String(process.env.NLP_ADD_TO ?? "").trim().toLowerCase() === "arcadia") { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
     // 3) depósito periódico
@@ -343,6 +349,19 @@ export class NeutralLp3 {
     } catch (e) { await this.note(`depósito falló · ${(e.shortMessage || e.message).slice(0, 180)}`); return false; }
   }
 
+  async checkBorrow() {
+    try {
+      await this.provider.call({ from: this.me, ...this.mgr("arcadiaToXlend", [1n]) });
+      this.s.borrowBlocked = null; await this.note("chequeo de préstamo en Arcadia: OK (la cuenta puede pedir cbBTC) · no se envió nada");
+      return true;
+    } catch (e) {
+      const d = e?.data ?? e?.info?.error?.data ?? "", name = KNOWN_ERR[String(d).slice(0, 10)] ?? (String(d).length >= 10 ? `datos ${String(d).slice(0, 74)}` : (e.shortMessage || e.message || "").slice(0, 100));
+      this.s.borrowBlocked = { t: Date.now(), why: name };
+      await this.note(`chequeo de préstamo en Arcadia: BLOQUEADO · ${name} · la arcadia no puede re-centrar, traspasar a XLend ni recibir depósitos; solo repagar o cerrar · no se envió nada`);
+      return false;
+    }
+  }
+
   /** Ensayo del depósito (eth_call, no envía nada): simula la misma transacción con USDC y permiso prestados por state override
    *  (USDC de Base, FiatToken: saldos en la ranura 9, permisos en la 10). Deja en los logs si el depósito del día va a simular;
    *  si no simula, prueba por partes (solo re-armar el mismo NFT, solo el USDC) para ubicar el paso que falla. */
@@ -353,6 +372,7 @@ export class NeutralLp3 {
       if (typeof d === "string" && d.length >= 10) {
         try { const pe = M.parseError(d); dec = pe ? `${pe.name}(${pe.args.map(String).join(", ")})` : ""; } catch { /* */ }
         if (!dec && d.startsWith("0x08c379a0")) { try { dec = `"${ethers.AbiCoder.defaultAbiCoder().decode(["string"], "0x" + d.slice(10))[0]}"`; } catch { /* */ } }
+        if (!dec && KNOWN_ERR[d.slice(0, 10)]) dec = KNOWN_ERR[d.slice(0, 10)];
         if (!dec) dec = `datos ${d.slice(0, 74)}`;
       }
       return `${msg}${dec ? ` · ${dec}` : ""}`;
