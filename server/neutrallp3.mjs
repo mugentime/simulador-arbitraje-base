@@ -303,9 +303,9 @@ export class NeutralLp3 {
     }
     // 2b') una vez por arranque: ¿Arcadia todavía le presta a esta cuenta? (eth_call de un traspaso de 1 sat; no envía nada).
     // Sin préstamo nuevo no hay re-centrado, ni traspaso a XLend, ni depósito: solo se puede repagar o cerrar.
-    if (!this.borrowChecked) { this.borrowChecked = true; const ok = await this.checkBorrow(); if (!ok) await this.arcadiaDiag().catch((e) => this.note(`diagnóstico Arcadia: error ${(e.shortMessage || e.message || String(e)).slice(0, 140)}`)); }
-    // 2c) con NLP_ADD_TO=arcadia: ensayo del depósito del día contra el estado real, una vez por arranque (solo lectura)
-    if (!this.rehearsed && r.inRange && String(process.env.NLP_ADD_TO ?? "").trim().toLowerCase() === "arcadia") { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
+    if (!this.borrowChecked) { this.borrowChecked = true; const ok = await this.checkBorrow(); if (ok === false) await this.arcadiaDiag().catch((e) => this.note(`diagnóstico Arcadia: error ${(e.shortMessage || e.message || String(e)).slice(0, 140)}`)); }
+    // 2c) ensayo del depósito del día contra el estado real, una vez por arranque (solo lectura): dice si NLP_ADD_TO=arcadia va a simular
+    if (!this.rehearsed && r.inRange) { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
     // 3) depósito periódico
     if (cfg.addUsd > 0 && r.inRange && Date.now() - (this.s.addAt ?? this.s.openedAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
   }
@@ -388,14 +388,21 @@ export class NeutralLp3 {
 
   async checkBorrow() {
     try {
-      await this.provider.call({ from: this.me, ...this.mgr("arcadiaToXlend", [1n]) });
+      // 2000 sat (≈ $1): con 1 sat el depósito en XLend revierte por monto y el chequeo daba un falso bloqueo
+      await this.provider.call({ from: this.me, ...this.mgr("arcadiaToXlend", [2000n]) });
       this.s.borrowBlocked = null; await this.note("chequeo de préstamo en Arcadia: OK (la cuenta puede pedir cbBTC) · no se envió nada");
       return true;
     } catch (e) {
-      const d = e?.data ?? e?.info?.error?.data ?? "", name = KNOWN_ERR[String(d).slice(0, 10)] ?? (String(d).length >= 10 ? `datos ${String(d).slice(0, 74)}` : (e.shortMessage || e.message || "").slice(0, 100));
-      this.s.borrowBlocked = { t: Date.now(), why: name };
-      await this.note(`chequeo de préstamo en Arcadia: BLOQUEADO · ${name} · la arcadia no puede re-centrar, traspasar a XLend ni recibir depósitos; solo repagar o cerrar · no se envió nada`);
-      return false;
+      const d = String(e?.data ?? e?.info?.error?.data ?? "");
+      if (KNOWN_ERR[d.slice(0, 10)]) {
+        this.s.borrowBlocked = { t: Date.now(), why: KNOWN_ERR[d.slice(0, 10)] };
+        await this.note(`chequeo de préstamo en Arcadia: BLOQUEADO · ${KNOWN_ERR[d.slice(0, 10)]} · la arcadia no puede re-centrar, traspasar a XLend ni recibir depósitos; solo repagar o cerrar · no se envió nada`);
+        return false;
+      }
+      let why = (e.shortMessage || e.message || "").slice(0, 100);
+      if (d.startsWith("0x08c379a0")) { try { why = `"${ethers.AbiCoder.defaultAbiCoder().decode(["string"], "0x" + d.slice(10))[0]}"`; } catch { /* */ } } else if (d.length >= 10) why = `datos ${d.slice(0, 74)}`;
+      this.s.borrowBlocked = null; await this.note(`chequeo de préstamo en Arcadia: no concluyente (${why}) · no es el bloqueo por versión · no se envió nada`);
+      return null;
     }
   }
 
