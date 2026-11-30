@@ -87,16 +87,18 @@ for (const r3 of [{ inRange: false }, { h: { arc: 1.10, arcOpen: 1.0, xlend: 1.0
   assert.equal(w.a3.s.entry.usd, 90); assert.equal(w.e.s.addOwedUsd, 10);
 }
 console.log("ok test_nlp_deposit_arcadia");
-// 6) ensayo (solo lectura): eth_call con state override; avisa si simula, si no simula o si el RPC ignora el override
+// 6) ensayo (solo lectura): eth_call con state override; avisa si simula, si no simula (y qué parte falla) o si el RPC ignora el override
 {
-  const w = world(0); const calls = [];
-  w.a3._p = { send: async (m, [tx, , ov]) => { calls.push({ m, tx, ov }); return tx.from ? "0x" : ethers.zeroPadValue(ethers.toBeHex(100000000n), 32); } };
+  const w = world(0); const calls = [], big = ethers.zeroPadValue(ethers.toBeHex(100000000n), 32);
+  w.a3._p = { send: async (m, [tx, , ov]) => { calls.push({ m, tx, ov }); return tx.to === mgr3 ? "0x" : big; } };
   assert.equal(await w.a3.rehearseDeposit(w.rA, 50), true);
-  assert.equal(calls.length, 2); assert.ok(calls.every((c) => c.m === "eth_call")); assert.equal(calls[1].tx.to, mgr3); assert.equal(calls[1].tx.from, me);
-  assert.equal(Object.keys(Object.values(calls[1].ov)[0].stateDiff).length, 2); assert.equal(w.sent.length, 0);
+  assert.equal(calls.length, 3); assert.ok(calls.every((c) => c.m === "eth_call")); assert.equal(calls[2].tx.to, mgr3); assert.equal(calls[2].tx.from, me);
+  assert.equal(Object.keys(Object.values(calls[2].ov)[0].stateDiff).length, 2); assert.equal(w.sent.length, 0);
   assert.ok(w.notes.some((m) => /ensayo del depósito de \$50: SIMULA BIEN/.test(m)));
-  w.a3._p = { send: async (m, [tx]) => { if (tx.from) throw new Error("execution reverted: X"); return ethers.zeroPadValue(ethers.toBeHex(100000000n), 32); } };
-  assert.equal(await w.a3.rehearseDeposit(w.rA, 50), false); assert.ok(w.notes.some((m) => /NO SIMULA · execution reverted: X/.test(m)));
+  let n = 0;
+  w.a3._p = { send: async (m, [tx]) => { if (tx.to === mgr3 && n++ !== 1) { const e = new Error("execution reverted"); e.data = M3.encodeErrorResult("InsufficientToRepayFlash", [1n, 2n]); throw e; } return tx.to === mgr3 ? "0x" : big; } };
+  assert.equal(await w.a3.rehearseDeposit(w.rA, 50), false);
+  const note = w.notes.find((m) => /NO SIMULA/.test(m)); assert.match(note, /InsufficientToRepayFlash\(1, 2\)/); assert.match(note, /re-armar el mismo NFT sin capital: simula \| solo el USDC a XLend: NO/);
   w.a3._p = { send: async () => ethers.zeroPadValue("0x00", 32) };
   assert.equal(await w.a3.rehearseDeposit(w.rA, 50), null); assert.ok(w.notes.some((m) => /no disponible/.test(m)));
 }

@@ -344,21 +344,42 @@ export class NeutralLp3 {
   }
 
   /** Ensayo del depósito (eth_call, no envía nada): simula la misma transacción con USDC y permiso prestados por state override
-   *  (USDC de Base, FiatToken: saldos en la ranura 9, permisos en la 10). Deja en los logs si el depósito del día va a simular. */
+   *  (USDC de Base, FiatToken: saldos en la ranura 9, permisos en la 10). Deja en los logs si el depósito del día va a simular;
+   *  si no simula, prueba por partes (solo re-armar el mismo NFT, solo el USDC) para ubicar el paso que falla. */
   async rehearseDeposit(r, C) {
+    const why = (e) => {
+      const d = e?.info?.error?.data ?? e?.data ?? e?.error?.data, msg = (e?.info?.error?.message || e?.shortMessage || e?.message || String(e)).slice(0, 120);
+      let dec = "";
+      if (typeof d === "string" && d.length >= 10) {
+        try { const pe = M.parseError(d); dec = pe ? `${pe.name}(${pe.args.map(String).join(", ")})` : ""; } catch { /* */ }
+        if (!dec && d.startsWith("0x08c379a0")) { try { dec = `"${ethers.AbiCoder.defaultAbiCoder().decode(["string"], "0x" + d.slice(10))[0]}"`; } catch { /* */ } }
+        if (!dec) dec = `datos ${d.slice(0, 74)}`;
+      }
+      return `${msg}${dec ? ` · ${dec}` : ""}`;
+    };
     try {
       const cfg = this.cfg, w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper)), z = sizing3(C, w0, cfg.k, cfg.xlendTarget);
-      const usdcIn = BigInt(Math.floor(C * 1e6)), flash = r.debt * 1003n / 1000n + BigInt(Math.floor(z.D / r.btc * 1e8 * 1.01));
-      const tx = this.mgr("rebuild", [this.args({ usdcIn, borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)), supplyBtc: BigInt(Math.floor(z.E / r.btc * 1e8)) }), flash]);
+      const usdcIn = BigInt(Math.floor(C * 1e6)), base = r.debt * 1003n / 1000n, flash = base + BigInt(Math.floor(z.D / r.btc * 1e8 * 1.01));
+      const full = this.args({ usdcIn, borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)), supplyBtc: BigInt(Math.floor(z.E / r.btc * 1e8)) });
       const A = ethers.AbiCoder.defaultAbiCoder(), k = ethers.keccak256, v = ethers.zeroPadValue(ethers.toBeHex(usdcIn * 2n), 32);
       const balSlot = k(A.encode(["address", "uint256"], [this.me, 9])), alSlot = k(A.encode(["address", "bytes32"], [this.s.manager, k(A.encode(["address", "uint256"], [this.me, 10]))]));
       const ov = { [NLP.USDC]: { stateDiff: { [balSlot]: v, [alSlot]: v } } };
-      const seen = BigInt(await this.provider.send("eth_call", [{ to: NLP.USDC, data: I.encodeFunctionData("allowance", [this.me, this.s.manager]) }, "latest", ov]));
-      if (seen < usdcIn) { await this.note(`ensayo del depósito de $${C}: no disponible (este RPC no aplicó el state override)`); return null; }
-      await this.provider.send("eth_call", [{ from: this.me, ...tx }, "latest", ov]);
-      await this.note(`ensayo del depósito de $${C}: SIMULA BIEN contra el estado real (LP +$${z.V.toFixed(2)} · deuda WETH +$${z.W.toFixed(2)} · cbBTC a XLend +$${z.E.toFixed(2)} · deuda Arcadia +$${z.D.toFixed(2)}) · no se envió nada`);
-      return true;
-    } catch (e) { await this.note(`ensayo del depósito de $${C}: NO SIMULA · ${(e.info?.error?.message || e.shortMessage || e.message || String(e)).slice(0, 180)} · no se envió nada`); return false; }
+      const call = (tx, o) => this.provider.send("eth_call", o ? [{ from: this.me, ...tx }, "latest", o] : [{ from: this.me, ...tx }, "latest"]);
+      const al = BigInt(await call({ to: NLP.USDC, data: I.encodeFunctionData("allowance", [this.me, this.s.manager]) }, ov)), bal = BigInt(await call({ to: NLP.USDC, data: I.encodeFunctionData("balanceOf", [this.me]) }, ov));
+      if (al < usdcIn || bal < usdcIn) { await this.note(`ensayo del depósito de $${C}: no disponible (el state override no se aplicó: permiso ${al}, saldo ${bal})`); return null; }
+      try {
+        await call(this.mgr("rebuild", [full, flash]), ov);
+        await this.note(`ensayo del depósito de $${C}: SIMULA BIEN contra el estado real (LP +$${z.V.toFixed(2)} · deuda WETH +$${z.W.toFixed(2)} · cbBTC a XLend +$${z.E.toFixed(2)} · deuda Arcadia +$${z.D.toFixed(2)}) · no se envió nada`);
+        return true;
+      } catch (e) {
+        const parts = [];
+        for (const [name, args, fl, o] of [["re-armar el mismo NFT sin capital", this.args({}), base + 10n, null], ["solo el USDC a XLend", this.args({ usdcIn }), base + 10n, ov], ["USDC + cbBTC a XLend, sin deuda WETH", this.args({ usdcIn, supplyBtc: full.supplyBtc }), flash, ov], ["completo con el doble de flash", full, flash * 2n, ov]]) {
+          try { await call(this.mgr("rebuild", [args, fl]), o); parts.push(`${name}: simula`); } catch (e2) { parts.push(`${name}: NO (${why(e2)})`); }
+        }
+        await this.note(`ensayo del depósito de $${C}: NO SIMULA · ${why(e)} · por partes → ${parts.join(" | ")} · no se envió nada`);
+        return false;
+      }
+    } catch (e) { await this.note(`ensayo del depósito de $${C}: error ${why(e)} · no se envió nada`); return false; }
   }
 
   /** Depósito del día dirigido a la arcadia (NLP_ADD_TO=arcadia; lo llama lp-neutral2, que lleva el calendario y el fondeo).
