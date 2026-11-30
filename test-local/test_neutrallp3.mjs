@@ -65,7 +65,7 @@ const ART = JSON.parse(fs.readFileSync(new URL("../server/artifacts/NeutralLpMan
 const M = new ethers.Interface(ART.abi);
 for (const f of ["rebuild", "arcadiaToXlend", "xlendToArcadia", "trimDebt", "xlendWithdraw", "sweep", "tokenId", "account", "removeTo"]) assert.ok(M.getFunction(f), f);
 assert.equal(M.deploy.inputs.length, 14);
-assert.equal(ART.version, "nlm-v3.0");
+assert.equal(ART.version, "nlm-v3.1");
 
 // 6) sin NLP3_OPEN no hace nada (ni despliega)
 const st = new Map(), store = { get: async (k) => st.get(k), set: async (k, v) => st.set(k, v) };
