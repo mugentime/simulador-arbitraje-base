@@ -109,6 +109,7 @@ export class NeutralLp3 {
       slipBps: Number(env("SLIP_BPS", 80)),
       minEth: ethers.parseEther(String(env("MIN_ETH", "0.002"))),
       close: env("CLOSE", null),
+      accountVersion: Number(env("ACCOUNT_VERSION", 5)), // versión de la cuenta de margen de Arcadia (la alberca solo le presta a la 5 desde 2026-11-30)
       addUsd: Number(env("ADD_USD", 0)),
       addEveryH: Number(env("ADD_EVERY_H", 24)),
       addMinUsd: Number(env("ADD_MIN_USD", 20)),
@@ -202,15 +203,22 @@ export class NeutralLp3 {
 
   // ---------------------------------------------------------------- contrato
   async ensureManager() {
+    // Sin posición y con una apertura pendiente: si el contrato guardado es de otra versión (p. ej. nlm-v3.0, que creó una cuenta
+    // de Arcadia versión 3 a la que la alberca ya no le presta), se archiva y se despliega el actual con una cuenta nueva.
+    if (this.s.manager && !this.s.tokenId && this.cfg.tag && !this.s.runs?.[this.cfg.tag]?.done && this.s.managerVer !== ART.version) {
+      this.s.oldManagers = [...(this.s.oldManagers ?? []), { manager: this.s.manager, account: this.s.account, ver: this.s.managerVer ?? "nlm-v3.0", t: Date.now() }].slice(-10);
+      await this.note(`contrato ${this.s.managerVer ?? "nlm-v3.0"} en ${this.s.manager} archivado (sin posición) · se despliega ${ART.version} con una cuenta de Arcadia versión ${this.cfg.accountVersion}`);
+      this.s.manager = null; this.s.account = null; this.s.managerTries = 0; await this.save();
+    }
     if (this.s.manager || (this.s.managerTries ?? 0) >= 3 || !this.cfg.tag) return;
     try {
       const salt = Math.floor(Date.now() / 1000) % 2 ** 32;
-      const args = [this.me, NLP.NPM, NLP.MORPHO, NLP.ROUTER, NLP3.XPOOL, NLP3.FACTORY, NLP3.LENDER, NLP.USDC, NLP.WETH, NLP.CBBTC, NLP.FEE, NLP3.DEBT_WETH, salt];
+      const args = [this.me, NLP.NPM, NLP.MORPHO, NLP.ROUTER, NLP3.XPOOL, NLP3.FACTORY, NLP3.LENDER, NLP.USDC, NLP.WETH, NLP.CBBTC, NLP.FEE, NLP3.DEBT_WETH, salt, BigInt(this.cfg.accountVersion)];
       const rc = await this.send("despliegue NeutralLpManagerV3 (crea la cuenta de margen de Arcadia)", { data: ART.bytecode + M.encodeDeploy(args).slice(2) });
       this.s.manager = rc.contractAddress;
       this.s.account = await new ethers.Contract(rc.contractAddress, ART.abi, this.provider).account();
       this.s.managerVer = ART.version; await this.save();
-      await this.note(`contrato NeutralLpManagerV3 (${ART.version}) en ${rc.contractAddress} · cuenta Arcadia ${this.s.account}`);
+      await this.note(`contrato NeutralLpManagerV3 (${ART.version}) en ${rc.contractAddress} · cuenta Arcadia ${this.s.account} (versión ${this.cfg.accountVersion})`);
     } catch (e) { this.s.managerTries = (this.s.managerTries ?? 0) + 1; await this.note(`despliegue falló (${this.s.managerTries}/3) · ${(e.shortMessage || e.message).slice(0, 160)}`); }
   }
 
@@ -240,6 +248,9 @@ export class NeutralLp3 {
       this.s.tokenId = (await new ethers.Contract(this.s.manager, ART.abi, this.provider).tokenId()).toString();
       run.done = true; this.s.openedAt = Date.now(); this.s.nftSince = Date.now();
       this.s.entry = { usd: C, eth: pr.eth, btc: pr.btc, V: z.V, t: Date.now() };
+      // apertura nueva: la cuenta del resultado empieza de cero (no arrastra la de una posición anterior ya cerrada)
+      Object.assign(this.s, { feesCollectedUsd: 0, feeLog: [], recenters: 0, transfers: 0, deleverages: 0, deposits: 0, depositedUsd: 0, capT: null, capUsdDays: 0, minArc: undefined, minXlend: undefined, addAt: null, outSince: null, lastRecenter: null, borrowBlocked: null });
+      this.borrowChecked = false; this.rehearsed = false;
       await this.save();
       const r = await this.read();
       await this.note(`abierta #${this.s.tokenId} · LP $${r.lp.toFixed(2)} · Arcadia deuda $${(Number(r.debt) / 1e8 * r.btc).toFixed(2)} salud ${r.h.arc.toFixed(3)} · XLend salud ${r.h.xlend.toFixed(3)} · neto ETH $${r.net.eth.toFixed(2)} BTC $${r.net.btc.toFixed(2)} · capital $${r.equity.toFixed(2)}`);

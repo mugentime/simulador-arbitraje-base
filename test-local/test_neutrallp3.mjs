@@ -60,11 +60,11 @@ const sw2 = neutralSwap({ x0: 0.3e18, dW: 0.8e18, px: pxr });
 assert.equal(sw2.sellToken0, false); near(Number(sw2.amountIn), 0.5e18 * pxr * 1.001, 1e-6);
 assert.ok(Number(sw2.minOut) < 0.5e18 * 1.001 && Number(sw2.minOut) > 0.49e18);
 
-// 5) artefacto: el ABI tiene lo que usa el módulo y el constructor pide 13 argumentos (dueño … salt)
+// 5) artefacto: el ABI tiene lo que usa el módulo y el constructor pide 14 argumentos (dueño … salt, versión de la cuenta de Arcadia)
 const ART = JSON.parse(fs.readFileSync(new URL("../server/artifacts/NeutralLpManagerV3.json", import.meta.url)));
 const M = new ethers.Interface(ART.abi);
 for (const f of ["rebuild", "arcadiaToXlend", "xlendToArcadia", "trimDebt", "xlendWithdraw", "sweep", "tokenId", "account", "removeTo"]) assert.ok(M.getFunction(f), f);
-assert.equal(M.deploy.inputs.length, 13);
+assert.equal(M.deploy.inputs.length, 14);
 assert.equal(ART.version, "nlm-v3.0");
 
 // 6) sin NLP3_OPEN no hace nada (ni despliega)

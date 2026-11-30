@@ -37,6 +37,7 @@ interface IPool {
 /// Arcadia: Factory, Account (v3, margen) y LendingPool.
 interface IArcadiaFactory {
     function createAccount(uint32 userSalt, uint256 accountVersion, address creditor) external returns (address account);
+    function upgradeAccountVersion(address account, uint256 version, bytes32[] calldata proofs) external;
 }
 
 interface IArcadiaAccount {
@@ -130,7 +131,6 @@ contract NeutralLpManagerV3 {
 
     uint256 private constant VARIABLE = 2; // modo de tasa variable de Aave v3
     uint24 private constant USDC_WETH_FEE = 500; // pool WETH/USDC 0.05 % para trimDebt
-    uint256 private constant ARCADIA_ACCOUNT_VERSION = 3; // cuenta de margen
 
     address public immutable owner;
     INPM public immutable npm;
@@ -138,6 +138,7 @@ contract NeutralLpManagerV3 {
     ISwapRouter02 public immutable router;
     IPool public immutable pool; // XLend
     IArcadiaPool public immutable lender; // alberca cbBTC de Arcadia
+    IArcadiaFactory public immutable factory; // fábrica de cuentas de Arcadia (también actualiza la versión de la cuenta)
     address public immutable account; // cuenta de margen de Arcadia (dueño: este contrato)
     address public immutable usdc;
     address public immutable token0; // WETH
@@ -183,7 +184,8 @@ contract NeutralLpManagerV3 {
         address _token1,
         uint24 _poolFee,
         address _debt0,
-        uint32 _salt
+        uint32 _salt,
+        uint256 _accountVersion // versión de la cuenta de margen que la alberca acepta (5 desde 2026-11-30; antes 3)
     ) {
         owner = _owner;
         npm = INPM(_npm);
@@ -191,12 +193,13 @@ contract NeutralLpManagerV3 {
         router = ISwapRouter02(_router);
         pool = IPool(_pool);
         lender = IArcadiaPool(_lender);
+        factory = IArcadiaFactory(_factory);
         usdc = _usdc;
         token0 = _token0;
         token1 = _token1;
         poolFee = _poolFee;
         debt0 = _debt0;
-        address acct = IArcadiaFactory(_factory).createAccount(_salt, ARCADIA_ACCOUNT_VERSION, _lender);
+        address acct = IArcadiaFactory(_factory).createAccount(_salt, _accountVersion, _lender);
         account = acct;
         INPM(_npm).setApprovalForAll(acct, true); // la cuenta jala el NFT en deposit()
         IERC20(_usdc).approve(_pool, type(uint256).max);
@@ -268,6 +271,23 @@ contract NeutralLpManagerV3 {
     /// NFT que ya no está en la cuenta de Arcadia (p. ej. el vacío tras un re-centrado) → dueño.
     function removeTo(uint256 id) external onlyOwner {
         npm.safeTransferFrom(address(this), owner, id);
+    }
+
+    /// Actualiza la cuenta de Arcadia a otra versión (solo puede pedirlo el dueño de la cuenta, que es este contrato). El
+    /// 2026-11-30 la alberca dejó de prestarle a la versión 3 y el contrato anterior no tenía cómo pedir la actualización.
+    function upgradeAccount(uint256 version, bytes32[] calldata proofs) external onlyOwner {
+        factory.upgradeAccountVersion(account, version, proofs);
+    }
+
+    /// Salida de emergencia: llamada arbitraria del dueño desde este contrato (cambios de protocolo que nadie previó).
+    function execute(address target, bytes calldata data) external onlyOwner returns (bytes memory r) {
+        bool ok;
+        (ok, r) = target.call(data);
+        if (!ok) {
+            assembly {
+                revert(add(r, 32), mload(r))
+            }
+        }
     }
 
     function sweep(address token, uint256 amount) external onlyOwner {
