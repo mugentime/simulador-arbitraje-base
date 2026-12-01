@@ -30,6 +30,7 @@ import { seedLedger, accrueFree, addDeposits, carryForward } from "./resultledge
 import { runGuard, guardIdle } from "./guard.mjs";
 import { Bridger, Topup, topupTargets, RemoteBridge } from "./bridge.mjs";
 import { MirrorFund } from "./mirrorfund.mjs";
+import { FundingMon } from "./fundingmon.mjs";
 import { Sniper } from "./sniper.mjs";
 import { EventFeed } from "./events.mjs";
 import { FastLoop } from "./fastloop.mjs";
@@ -733,6 +734,11 @@ async function logDcaCost() {
   if (!strategy || strategy.kind !== "beefy-clm-dca" || !strategy.x?.wallet) return;
   try { for (const l of await dcaCostReport(strategy, { ethUsd: strategy.lastCtx?.ethUsd ?? null })) console.log(`${new Date().toISOString()} ${l}`); }
   catch (e) { console.log(`${new Date().toISOString()} dca costo: error ${e.message}`); }
+}
+// Monitor de funding de perpetuos (solo lectura, sin llaves ni órdenes): ¿cobrar funding habría ganado más que la arcadia? FUND_MON=0 lo apaga.
+if (CHAIN_CFG.key === "base" && process.env.FUND_MON !== "0") {
+  const fundingMon = new FundingMon({ store, diag });
+  fundingMon.init().then(() => { fundingMon.start(); return diag(`funding: activo · cada ${fundingMon.cfg.everyMin} min · palanca ${fundingMon.cfg.lev}x · hasta ${fundingMon.cfg.maxCoins} pares con spot · solo lectura`); }).catch((e) => diag(`funding: no arrancó (${String(e?.message ?? e).slice(0, 120)})`));
 }
 setTimeout(logDcaCost, 4 * 60_000);
 setInterval(logDcaCost, 60 * 60_000);
