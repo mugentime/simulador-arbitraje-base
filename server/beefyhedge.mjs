@@ -232,6 +232,15 @@ export class BeefyHedge {
       // balance" al ofrecer todo el saldo): se ofrece el 99.5 % y lo que sobre queda suelto en Optimism (cuenta en el capital).
       if (!run.feeFix && this.run.clmShares === undefined) { for (const k of ["usdcIn", "ethIn", "xIn", "usdcForClm", "ratio"]) delete this.run[k]; run.feeFix = 1; }
       this.dcaUsd = Math.floor(run.opGot * 0.995 * 100) / 100; // enterClm usa este monto del USDC de la wallet
+      // 2026-12-04: el primer deposit al CLM se envió pero el RPC falló al confirmar ("could not coalesce error") y no quedó
+      // registrado. Si el USDC ya no está y hay participaciones del CLM sueltas en la wallet, se salta al depósito en el vault.
+      if (this.run.clmShares === undefined && this.run.vault) {
+        const [loose, usdc] = await Promise.all([this.bal(this.run.clm), this.bal(BH.USDC)]);
+        if (loose > 0n && usdc < ethers.parseUnits(String(this.dcaUsd), 6)) {
+          Object.assign(this.run, { ethIn: "0", usdcIn: String(usdc), xIn: "0", usdcForClm: "0", clmShares: String(loose), used: ["0", "0"], cleanup: { passes: 0, added: "0", soldX: "0", leftStable: "0", leftX: "0", recovered: true } });
+          await this.note(`el deposit al CLM ya se había hecho (no quedó registrado por una falla del RPC): ${ethers.formatUnits(loose, 18)} participaciones del CLM sueltas en la wallet → van al vault`);
+        } else if (loose === 0n && usdc < ethers.parseUnits("1", 6)) throw new Error("el USDC no está en la wallet de Optimism ni hay participaciones del CLM sueltas: revisar a mano antes de seguir");
+      }
       const { px } = await this.hl.mark(BH.COIN);
       await enterClm(this, { ethUsd: px });
       run.step = "corto"; await this.save();
