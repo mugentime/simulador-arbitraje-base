@@ -124,7 +124,12 @@ export class BeefyHedge {
   async send(step, tx) {
     const gasLimit = await this.sim(tx);
     const r = await this.signer.sendTransaction({ ...tx, gasLimit });
-    const rc = await this.provider.waitForTransaction(r.hash, 1, 180_000);
+    // si el RPC falla al confirmar, se vuelve a esperar el MISMO hash con otro RPC (2026-12-04: un deposit enviado quedó sin registrar)
+    let rc = null;
+    for (let i = 0; i < 3 && !rc; i++) {
+      try { rc = await this.provider.waitForTransaction(r.hash, 1, 180_000); }
+      catch (e) { await this.diag(`lp-beefy-op: ${step} enviada ${r.hash}; el RPC falló al confirmar (${(e.shortMessage || e.message).slice(0, 80)}) → otro RPC`); this.useRpc(this.rpcIdx + 1); }
+    }
     if (!rc || rc.status !== 1) { this.signer.reset(); throw new Error(`${step}: ${r.hash} ${rc ? "revertida" : "sin recibo"}`); }
     (this.run ??= { txs: [] }).txs ??= []; this.run.txs.push({ step, hash: r.hash });
     await this.note(`${step} · tx ${r.hash}`); await this.save();
