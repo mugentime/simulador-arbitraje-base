@@ -25,7 +25,7 @@ export const BH = {
   COIN: "ETH",
   // Uniswap v3 en Optimism (docs.uniswap.org/contracts/v3/reference/deployments/optimism-deployments); se verifica en la cadena
   NET: { beefy: "optimism", stable: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", stableSym: "USDC", stableDec: 6, wnative: "0x4200000000000000000000000000000000000006", router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", uniFactory: "0x1F98431c8aD98523631AE4a59f267346ea31F984", nativeFee: 500 },
-  RPCS: ["https://mainnet.optimism.io", "https://optimism-rpc.publicnode.com", "https://optimism.drpc.org", "https://1rpc.io/op"],
+  RPCS: ["https://optimism-rpc.publicnode.com", "https://mainnet.optimism.io", "https://optimism.drpc.org", "https://1rpc.io/op"],
   DEST: { gas: { id: 10, currency: "0x0000000000000000000000000000000000000000" }, op: { id: 10, currency: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85" }, hl: { id: 1337, currency: "0x00000000000000000000000000000000" } },
 };
 const I = new ethers.Interface([
@@ -108,7 +108,8 @@ export class BeefyHedge {
   }
   useRpc(i) {
     this.rpcIdx = i % BH.RPCS.length;
-    const urls = process.env.ALCHEMY_KEY ? [`https://opt-mainnet.g.alchemy.com/v2/${process.env.ALCHEMY_KEY}`, ...BH.RPCS] : BH.RPCS;
+    // públicos primero: la cuota mensual de Alchemy se agota (2026-12-04: "could not coalesce error")
+    const urls = process.env.ALCHEMY_KEY ? [...BH.RPCS, `https://opt-mainnet.g.alchemy.com/v2/${process.env.ALCHEMY_KEY}`] : BH.RPCS;
     this.provider = new ethers.JsonRpcProvider(urls[this.rpcIdx % urls.length], BH.OP_ID, { staticNetwork: true });
     this.wallet = new ethers.Wallet(process.env.PRIVATE_KEY.trim(), this.provider);
     this.signer = new ethers.NonceManager(this.wallet);
@@ -190,8 +191,8 @@ export class BeefyHedge {
       if (this.s.opened && !this.s.closed) await this.monitor();
     } catch (e) {
       const m = (e.shortMessage || e.message || String(e)).slice(0, 220);
-      if (/network|timeout|ECONN|fetch failed|missing response|429/i.test(m)) this.useRpc(this.rpcIdx + 1);
-      if (e.wait) { if (Date.now() - (this.s.waitAt ?? 0) > 600_000) { this.s.waitAt = Date.now(); await this.note(m); } }
+      if (/network|timeout|ECONN|fetch failed|missing response|429|coalesce|capacity|exceeded|bad response/i.test(m)) this.useRpc(this.rpcIdx + 1);
+      if (e.wait || e.retry) { if (Date.now() - (this.s.waitAt ?? 0) > 600_000) { this.s.waitAt = Date.now(); await this.note(m); } }
       else await this.note(`error · ${m}`);
     } finally { this.busy = false; await this.save().catch(() => {}); }
   }
