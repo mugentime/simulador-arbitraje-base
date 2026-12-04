@@ -289,8 +289,9 @@ export class BeefyHedge {
 
   line(r) {
     const o = this.s.opened; if (!o || !r) return "lp-beefy-op: sin posición";
-    const p = perf(r.capital, o.deposited, o.at), net = r.lpEth + r.h.size;
-    return `lp-beefy-op: vault ${this.cfg.vaultId} · LP $${r.lp.toFixed(2)} (${r.lpEth.toFixed(5)} ETH + $${r.lpUsdc.toFixed(2)} USDC) ${r.inRange === false ? "FUERA de rango" : r.inRange ? "en rango" : ""} · corto ${r.h.size} ETH · neto ETH ${net >= 0 ? "+" : ""}$${(net * r.px).toFixed(2)} · Hyperliquid $${r.hlOwn.toFixed(2)} margen usado ${(r.h.usage * 100).toFixed(0)} %${r.h.liqPx ? ` liq $${r.h.liqPx}` : ""} · funding cobrado $${r.h.funding.toFixed(3)} · reajustes ${this.s.rebal} (comisiones ≈ $${this.s.rebalFeeUsd.toFixed(3)}) · puentes $${this.s.bridgeFeeUsd.toFixed(2)} · suelto en Optimism $${r.loose.toFixed(2)} · capital $${r.capital.toFixed(2)} (depositado $${o.deposited.toFixed(2)}) · resultado ${p.res >= 0 ? "+" : "−"}$${Math.abs(p.res).toFixed(2)} (${p.pct.toFixed(2)} %) en ${(p.days * 24).toFixed(1)} h${p.perDay != null ? ` = ${p.perDay.toFixed(3)} %/día` : ""} · ETH $${r.px}`;
+    // base = capital al quedar cubierta (Jose 2026-12-04 17:02: la pérdida del arranque, por la falla de RPC, no es de la estrategia)
+    const base = o.capital0 ?? o.deposited, p = perf(r.capital, base, o.at), net = r.lpEth + r.h.size;
+    return `lp-beefy-op: vault ${this.cfg.vaultId} · LP $${r.lp.toFixed(2)} (${r.lpEth.toFixed(5)} ETH + $${r.lpUsdc.toFixed(2)} USDC) ${r.inRange === false ? "FUERA de rango" : r.inRange ? "en rango" : ""} · corto ${r.h.size} ETH · neto ETH ${net >= 0 ? "+" : ""}$${(net * r.px).toFixed(2)} · Hyperliquid $${r.hlOwn.toFixed(2)} margen usado ${(r.h.usage * 100).toFixed(0)} %${r.h.liqPx ? ` liq $${r.h.liqPx}` : ""} · funding cobrado $${r.h.funding.toFixed(3)} · reajustes ${this.s.rebal} (comisiones ≈ $${this.s.rebalFeeUsd.toFixed(3)}) · puentes $${this.s.bridgeFeeUsd.toFixed(2)} · suelto en Optimism $${r.loose.toFixed(2)} · capital $${r.capital.toFixed(2)} (base al abrir $${base.toFixed(2)}; depositado $${o.deposited.toFixed(2)}, arranque ${(base - o.deposited) >= 0 ? "+" : "−"}$${Math.abs(base - o.deposited).toFixed(2)} fuera del resultado) · resultado ${p.res >= 0 ? "+" : "−"}$${Math.abs(p.res).toFixed(2)} (${p.pct.toFixed(2)} %) en ${(p.days * 24).toFixed(1)} h${p.perDay != null ? ` = ${p.perDay.toFixed(3)} %/día` : ""} · ETH $${r.px}`;
   }
 
   async closeAll(tag) {
@@ -307,7 +308,7 @@ export class BeefyHedge {
       const b = this.s.base ?? { opUsdc: 0, hl: 0 };
       const r = { capital: Number(await this.bal(BH.USDC)) / 1e6 - b.opUsdc + (await this.hl.state(BH.COIN)).account - b.hl };
       run.done = true; run.step = "hecho"; this.s.closed = { at: Date.now(), tag, capital: r.capital };
-      const p = perf(r.capital, this.s.opened.deposited, this.s.opened.at);
+      const p = perf(r.capital, this.s.opened.capital0 ?? this.s.opened.deposited, this.s.opened.at);
       await this.note(`CERRADA · USDC en Optimism + cuenta de Hyperliquid = $${r.capital.toFixed(2)} · depositado $${this.s.opened.deposited.toFixed(2)} · resultado ${p.res >= 0 ? "+" : "−"}$${Math.abs(p.res).toFixed(2)} en ${p.days.toFixed(2)} días · los fondos quedan en Optimism y Hyperliquid`);
     }
   }
