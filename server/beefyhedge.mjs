@@ -228,7 +228,10 @@ export class BeefyHedge {
     }
     if (run.step === "depositar") {
       this.run ??= { txs: [] };
-      this.dcaUsd = run.opGot; // enterClm usa este monto del USDC de la wallet
+      // 2026-12-04: con depósito solo en USDC el CLM cobra su comisión (≈ 0.14 %) ENCIMA del monto ("transfer amount exceeds
+      // balance" al ofrecer todo el saldo): se ofrece el 99.5 % y lo que sobre queda suelto en Optimism (cuenta en el capital).
+      if (!run.feeFix && this.run.clmShares === undefined) { for (const k of ["usdcIn", "ethIn", "xIn", "usdcForClm", "ratio"]) delete this.run[k]; run.feeFix = 1; }
+      this.dcaUsd = Math.floor(run.opGot * 0.995 * 100) / 100; // enterClm usa este monto del USDC de la wallet
       const { px } = await this.hl.mark(BH.COIN);
       await enterClm(this, { ethUsd: px });
       run.step = "corto"; await this.save();
