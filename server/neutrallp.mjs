@@ -207,6 +207,7 @@ export class NeutralLp {
       minEth: ethers.parseEther(process.env.NLP_MIN_ETH ?? "0.002"),
       closeOld: process.env.NLP_CLOSE_OLD || null,
       close: process.env.NLP_CLOSE || null, // etiqueta: cierra todo y deja USDC/WETH en la wallet
+      closeRest: process.env.NLP_CLOSE_REST || null, // etiqueta (2026-12-04): tras el cierre, liquida la deuda WETH que quedó en Compound y retira el colateral
       compoundUsd: Number(process.env.NLP_COMPOUND_USD ?? 10), // comisiones por cobrar que disparan el re-apalancamiento (0 = apagado)
       compoundCooldownMin: Number(process.env.NLP_COMPOUND_COOLDOWN_MIN ?? 10),
       compoundGain: process.env.NLP_COMPOUND_GAIN === "1", // la ganancia por precio y las comisiones ya cobradas también suman al umbral y se re-apalancan
@@ -304,6 +305,7 @@ export class NeutralLp {
       if (this.cfg.closeOld && !this.s.runs[`old:${this.cfg.closeOld}`]?.done) await this.closeOld(this.cfg.closeOld);
       await this.ensureManager();
       if (this.cfg.close && this.s.tokenId && !this.s.runs[`close:${this.cfg.close}`]?.done) { await this.closeAll(this.cfg.close); if (!this.s.closed) return; }
+      if (this.cfg.closeRest && this.s.closed && !this.s.runs[`rest:${this.cfg.closeRest}`]?.done) await this.closeRest(this.cfg.closeRest);
       await this.renewManager();
       // re-apertura con otro apalancamiento: posición cerrada + etiqueta de apertura nueva → abre de nuevo en la misma vuelta
       if (this.s.closed && this.cfg.tag && !this.s.runs[this.cfg.tag]?.done) {
@@ -612,6 +614,35 @@ export class NeutralLp {
       this.s.closeReturned = ret > expected * 0.98 && ret < expected * 1.005 ? ret : Math.floor(expected * 0.99 * 100) / 100;
       await this.note(`cerrada · devolvió $${this.s.closeReturned.toFixed(2)} en USDC${this.s.closeWethUsd > 0.005 ? ` + ${wethGot.toFixed(6)} WETH ($${this.s.closeWethUsd.toFixed(2)}) que se quedan en la wallet` : ""} · wallet USDC ${ethers.formatUnits(await this.c(NLP.USDC).balanceOf(this.me), 6)} · deuda WETH restante ${ethers.formatEther(debt)}`);
     } catch (e) { await this.note(`cierre ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 180)}`); }
+  }
+
+  /** Resto del cierre (2026-12-04, cierre fin-1204): la deuda WETH de Compound era mayor que el WETH del LP (la cobertura cubría todo
+   *  el LP con WETH), así que el cierre dejó deuda y 10 % del colateral. Compra el WETH exacto con USDC de la wallet (Uniswap v3
+   *  0.05 %, directo al contrato), lo suministra a Compound (repaga), retira el colateral USDC y lo que sobre, y barre a la wallet. */
+  async closeRest(tag) {
+    const run = (this.s.runs[`rest:${tag}`] ??= { tries: 0 });
+    if (run.done || run.tries >= 3) return; run.tries++;
+    try {
+      const comet = this.c(NLP.COMET), mg = this.s.manager;
+      let debt = await comet.borrowBalanceOf(mg);
+      if (debt > 0n) {
+        const need = debt * 1003n / 1000n + 1000n;
+        const px = this.s.last?.eth ?? 1700;
+        const maxIn = BigInt(Math.ceil(Number(ethers.formatEther(need)) * px * 1.04 * 1e6));
+        const R = new ethers.Interface(["function exactOutputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountOut,uint256 amountInMaximum,uint160 sqrtPriceLimitX96)) payable returns (uint256 amountIn)"]);
+        if ((await this.c(NLP.USDC).allowance(this.me, NLP.ROUTER)) < maxIn) await this.send(`cierre ${tag}: approve USDC→router`, { to: NLP.USDC, data: I.encodeFunctionData("approve", [NLP.ROUTER, maxIn]) });
+        await this.send(`cierre ${tag}: compra ${ethers.formatEther(need)} WETH (máx. $${(Number(maxIn) / 1e6).toFixed(2)} USDC) para la deuda de Compound`, { to: NLP.ROUTER, data: R.encodeFunctionData("exactOutputSingle", [{ tokenIn: NLP.USDC, tokenOut: NLP.WETH, fee: 500, recipient: mg, amountOut: need, amountInMaximum: maxIn, sqrtPriceLimitX96: 0n }]) });
+        await this.send(`cierre ${tag}: repaga la deuda WETH de Compound`, this.mgr("cometSupply", [NLP.WETH, 0n]));
+      }
+      debt = await comet.borrowBalanceOf(mg);
+      if (debt > 0n) throw new Error(`queda deuda ${ethers.formatEther(debt)} WETH`);
+      const coll = await comet.collateralBalanceOf(mg, NLP.USDC);
+      if (coll > 0n) await this.send(`cierre ${tag}: retira el colateral USDC de Compound ($${(Number(coll) / 1e6).toFixed(2)})`, this.mgr("cometWithdraw", [NLP.USDC, coll]));
+      if ((await comet.balanceOf(mg)) > 0n) await this.send(`cierre ${tag}: retira el WETH sobrante de Compound`, this.mgr("cometWithdraw", [NLP.WETH, ethers.MaxUint256]));
+      for (const t of [NLP.USDC, NLP.WETH, NLP.CBBTC]) if ((await this.c(t).balanceOf(mg)) > 0n) await this.send(`cierre ${tag}: saldo a la wallet`, this.mgr("sweep", [t, 0n]));
+      run.done = true;
+      await this.note(`cierre ${tag} completo: Compound sin deuda ni colateral · wallet USDC ${ethers.formatUnits(await this.c(NLP.USDC).balanceOf(this.me), 6)} · WETH ${ethers.formatEther(await this.c(NLP.WETH).balanceOf(this.me))}`);
+    } catch (e) { await this.note(`cierre ${tag} (resto) falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 180)}`); }
   }
 
   line() {

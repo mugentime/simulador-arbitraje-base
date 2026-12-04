@@ -19,6 +19,7 @@ import { NeutralLp } from "./neutrallp.mjs";
 import { NeutralLp2 } from "./neutrallp2.mjs";
 import { NeutralLp3 } from "./neutrallp3.mjs";
 import { SpcxLp, SpcxFund } from "./spcxlp.mjs";
+import { BeefyHedge } from "./beefyhedge.mjs";
 import { beefyWallet, beefyWalletLine, walletBalances, walletBalancesLine } from "./beefywallet.mjs";
 import { beefyDashboard, beefyDashLine, carryDash } from "./beefydash.mjs";
 import { dcaCostReport } from "./dcacost.mjs";
@@ -271,6 +272,7 @@ async function loop() {
       await ensureNeutralLp2(exec, p).catch((e) => diag(`lp-neutral2: no arrancó · ${e.message}`));
       await ensureNeutralLp3(exec, p).catch((e) => diag(`lp-neutral3: no arrancó · ${e.message}`));
       await ensureSpcx(exec, p).catch((e) => diag(`lp-spcx: no arrancó · ${e.message}`));
+      await ensureBeefyHedge(exec, p).catch((e) => diag(`lp-beefy-op: no arrancó · ${e.message}`));
       if (process.env.STRATEGY && process.env.STRATEGY_RUN) {
         if (!strategy) { strategy = new Strategy({ executor: exec, provider: p, store, diag }); strategy.reserveStable = mirrorReserve; strategy.reserveDollars = spcxReserveUsdg; await strategy.init(); }
         else { strategy.x = exec; strategy.provider = p; }
@@ -376,6 +378,16 @@ async function ensureSpcx(exec, p) {
     await diag(`lp-spcx: activo · ${spcxLp.cfg.live ? "EN VIVO" : "modo lectura"} · ${spcxLp.s.tokenId ? `vigila #${spcxLp.s.tokenId}` : `apertura ${spcxLp.cfg.tag} ($${spcxLp.cfg.usd})`} · rango ±${spcxLp.cfg.rangePct} % · corto ${spcxLp.cfg.lev}× · reajuste ${spcxLp.cfg.rebalPct} % · cada ${spcxLp.cfg.everyS} s`);
   } else { spcxLp.x = exec; spcxLp.provider = p; }
 }
+// lp-beefy-op (doc 68): vault Beefy CLM WETH-USDC en Optimism + corto de ETH en Hyperliquid; corre en el worker de Base.
+let beefyHedge = null;
+async function ensureBeefyHedge(exec, p) {
+  if (CHAIN_CFG.key !== "base" || process.env.BH === "0" || !exec?.wallet) return;
+  if (!beefyHedge) {
+    if (!process.env.BH_OPEN && !(await store.get("bh"))?.opened) return;
+    beefyHedge = new BeefyHedge({ executor: exec, provider: p, store, diag }); await beefyHedge.init(); beefyHedge.start();
+    await diag(`lp-beefy-op: activo · ${beefyHedge.live ? "EN VIVO" : "modo lectura"} · ${beefyHedge.s.opened ? `vigila (abierta ${new Date(beefyHedge.s.opened.at).toISOString()})` : `apertura ${beefyHedge.cfg.tag} (vault $${beefyHedge.cfg.lpUsd} + margen $${beefyHedge.cfg.hlUsd})`} · corto ${beefyHedge.cfg.lev}x · reajuste ${beefyHedge.cfg.rebalPct} % · cada ${beefyHedge.cfg.everyS} s`);
+  } else { beefyHedge.x = exec; beefyHedge.baseProvider = p; }
+}
 /** USDG de Robinhood apartado para la apertura de lp-spcx (no lo usan el DCA ni el puente diario). */
 function spcxReserveUsdg() { return CHAIN_CFG.key === "robinhood" && spcxLp ? spcxLp.reserveUsdg() : 0n; }
 /** LP neutral v2 (cobertura completa en XLend): corre en paralelo a la v1 y usa su proveedor (RPC privados y cambio por fallas). */
@@ -417,6 +429,7 @@ async function dcaOnlyLoop(exec, p) {
       await ensureNeutralLp2(exec, p).catch((e) => diag(`lp-neutral2: no arrancó · ${e.message}`));
       await ensureNeutralLp3(exec, p).catch((e) => diag(`lp-neutral3: no arrancó · ${e.message}`));
       await ensureSpcx(exec, p).catch((e) => diag(`lp-spcx: no arrancó · ${e.message}`));
+      await ensureBeefyHedge(exec, p).catch((e) => diag(`lp-beefy-op: no arrancó · ${e.message}`));
   await diag(`servidor: modo solo DCA (sin arbitraje, flashloans, liquidaciones, harvests, mempool ni eventos) · estrategia ${strategy ? `${strategy.kind} ${process.env.STRATEGY_VAULT_ID ?? ""}` : "—"}${process.env.DCA_EXTRA ? ` + extra ${process.env.DCA_EXTRA}` : ""} · recargas ${topups.length} · puente ${bridger ? "sí" : "no"}`);
   const until = Date.now() + 3600_000, tick = Math.max(15, Number(process.env.DCA_TICK_S ?? 60)) * 1000;
   let n = 0, lastTickErr = null;
@@ -550,6 +563,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.url.startsWith("/api/neutral-lp2")) {
     res.writeHead(200, headers); return res.end(J(neutralLp2 ? neutralLp2.view() : { ready: false }));
+  }
+  if (req.url.startsWith("/api/beefy-hedge")) {
+    res.writeHead(200, headers); return res.end(J(beefyHedge ? beefyHedge.view() : { ready: false }));
   }
   if (req.url.startsWith("/api/spcx")) {
     res.writeHead(200, headers); return res.end(J(spcxLp ? spcxLp.view() : { ready: false, fund: spcxFund?.s ?? null }));
