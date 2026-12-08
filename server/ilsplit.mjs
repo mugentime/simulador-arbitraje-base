@@ -21,7 +21,7 @@ export const IL_TOPICS = [EV.getEvent("IncreaseLiquidity").topicHash, EV.getEven
 const SLOT0 = new ethers.Interface(["function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,uint8,bool)"]);
 
 /** Estado nuevo: empieza a leer eventos en `fromBlock` (incluido). */
-export const IL_VERSION = 2; // v2: eventos solo del RPC privado + verificación de que cada re-centrado conocido quedó leído
+export const IL_VERSION = 3; // v2: eventos solo del RPC privado + verificación de cierres · v3: bloque de inicio de la arcadia por fecha exacta
 export function newIl(fromBlock) { return { v: IL_VERSION, from: fromBlock, scanned: fromBlock - 1, nfts: {}, fixed: 0, closes: 0, closedIds: [], unknown: 0, log: [] }; }
 
 /** Aplica un evento ({id, kind: "inc"|"dec", liq, a0, a1, block}; cantidades crudas como Number). px = {eth, btc} del bloque
@@ -61,13 +61,19 @@ export async function pricesAtBlock(p, block) {
   return { eth, btc: eth / (px * 1e10) };
 }
 
-/** Primer bloque de Base con timestamp ≥ tMs − margen (Base: un bloque cada 2 s). */
+/** Bloque de Base con timestamp ≈ tMs − margen, por búsqueda binaria sobre los timestamps (no supone un tiempo de bloque:
+ *  Base pasó de 2 s a ≈ 0.2 s por bloque, y suponer 2 s hacía empezar a leer días después de la apertura). */
 export async function blockAtTime(p, tMs, marginS = 600) {
-  const latest = await p.getBlock("latest"), want = Math.floor(tMs / 1000) - marginS;
-  let b = latest.number - Math.ceil((latest.timestamp - want) / 2);
-  const blk = await p.getBlock(b);
-  if (blk) b += Math.round((want - blk.timestamp) / 2);
-  return Math.max(0, b);
+  const want = Math.floor(tMs / 1000) - marginS;
+  const latest = await p.getBlock("latest");
+  if (latest.timestamp <= want) return latest.number;
+  let lo = 0, hi = latest.number;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2), b = await p.getBlock(mid);
+    if (!b) throw new Error(`sin bloque ${mid}`);
+    if (b.timestamp < want) lo = mid; else hi = mid;
+  }
+  return lo; // último bloque antes de `want`: se lee desde un poco antes, nunca después
 }
 
 /** Lee los eventos de liquidez de las NFTs `ids` desde st.scanned + 1 hasta `toBlock`, en tramos (el tramo se achica si el
