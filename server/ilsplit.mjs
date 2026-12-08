@@ -21,7 +21,8 @@ export const IL_TOPICS = [EV.getEvent("IncreaseLiquidity").topicHash, EV.getEven
 const SLOT0 = new ethers.Interface(["function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,uint8,bool)"]);
 
 /** Estado nuevo: empieza a leer eventos en `fromBlock` (incluido). */
-export function newIl(fromBlock) { return { from: fromBlock, scanned: fromBlock - 1, nfts: {}, fixed: 0, closes: 0, unknown: 0, log: [] }; }
+export const IL_VERSION = 2; // v2: eventos solo del RPC privado + verificación de que cada re-centrado conocido quedó leído
+export function newIl(fromBlock) { return { v: IL_VERSION, from: fromBlock, scanned: fromBlock - 1, nfts: {}, fixed: 0, closes: 0, closedIds: [], unknown: 0, log: [] }; }
 
 /** Aplica un evento ({id, kind: "inc"|"dec", liq, a0, a1, block}; cantidades crudas como Number). px = {eth, btc} del bloque
  *  (solo hace falta en "dec"). Devuelve la pérdida impermanente que quedó fija con este evento (USD, negativa = pérdida). */
@@ -38,7 +39,7 @@ export function applyIlEvent(st, ev, px) {
   const il = (ev.a0 - f * n.h0) / 1e18 * px.eth + (ev.a1 - f * n.h1) / 1e8 * px.btc;
   n.h0 *= 1 - f; n.h1 *= 1 - f; n.L = f >= 1 ? 0 : n.L - ev.liq;
   st.fixed += il;
-  if (n.L <= 0) { st.closes++; delete st.nfts[id]; }
+  if (n.L <= 0) { st.closes++; delete st.nfts[id]; st.closedIds = [...(st.closedIds ?? []), id].slice(-300); }
   st.log = [...(st.log ?? []), { block: ev.block, id, il: +il.toFixed(4), full: f >= 1 }].slice(-60);
   return il;
 }
@@ -47,7 +48,7 @@ export function applyIlEvent(st, ev, px) {
  *  `liq` = liquididad actual de la NFT: si no coincide con la de los eventos leídos (falta leer alguno), null: no se adivina. */
 export function openIl(st, id, am, pr, liq) {
   const n = st?.nfts?.[String(id)];
-  if (!n || !st.ready) return null;
+  if (!n || !st.ready || st.incomplete) return null;
   if (liq != null && Math.abs(n.L - liq) > 1e-6 * Math.max(1, liq)) return null;
   return (am.a0 - n.h0) / 1e18 * pr.eth + (am.a1 - n.h1) / 1e8 * pr.btc;
 }
@@ -72,9 +73,10 @@ export async function blockAtTime(p, tMs, marginS = 600) {
 /** Lee los eventos de liquidez de las NFTs `ids` desde st.scanned + 1 hasta `toBlock`, en tramos (el tramo se achica si el
  *  RPC lo rechaza), con un tope de tiempo por llamada para no frenar al bot. Por tramo: primero lee todo (eventos y precios),
  *  luego aplica; si algo falla, el tramo no se aplica y se reintenta en la siguiente vuelta. true = ya está al día. */
-export async function scanIl(st, { providers, ids, toBlock, budgetMs = 20_000, maxChunk = 50_000, npm = NLP.NPM }) {
+export async function scanIl(st, { providers, ids, toBlock, budgetMs = 20_000, maxChunk = 50_000, npm = NLP.NPM, priceProviders = providers }) {
   const t0 = Date.now(), topicIds = [...new Set(ids.filter(Boolean).map(String))].map((id) => ethers.toBeHex(BigInt(id), 32));
   if (!topicIds.length) return st.scanned >= toBlock;
+  maxChunk = Math.min(maxChunk, st.maxChunk ?? maxChunk); // tras una lectura incompleta, el tramo ya no vuelve a crecer
   st.chunk = Math.min(st.chunk ?? maxChunk, maxChunk);
   while (st.scanned < toBlock && Date.now() - t0 < budgetMs) {
     const from = st.scanned + 1, to = Math.min(toBlock, from + st.chunk - 1);
@@ -89,7 +91,7 @@ export async function scanIl(st, { providers, ids, toBlock, budgetMs = 20_000, m
     for (const ev of evs) {
       if (ev.kind !== "dec" || px[ev.block]) continue;
       let got = null, perr = null;
-      for (const p of [used, ...providers.filter((q) => q !== used)]) { try { got = await pricesAtBlock(p, ev.block); break; } catch (e) { perr = e; } }
+      for (const p of [used, ...priceProviders.filter((q) => q !== used)]) { try { got = await pricesAtBlock(p, ev.block); break; } catch (e) { perr = e; } }
       if (!got) throw perr ?? new Error(`sin precio en el bloque ${ev.block}`);
       px[ev.block] = got;
     }
@@ -102,16 +104,39 @@ export async function scanIl(st, { providers, ids, toBlock, budgetMs = 20_000, m
 
 const FALLBACKS = [];
 const fallbacks = () => { if (!FALLBACKS.length) for (const u of NLP.RPCS) FALLBACKS.push(new ethers.JsonRpcProvider(u, 8453, { staticNetwork: true })); return FALLBACKS; };
+/** NFTs que ya se cerraron (re-centrado o cierre) y cuyo cierre no aparece en los eventos leídos. */
+export function missingCloses(st, expectClosed) {
+  const got = new Set((st.closedIds ?? []).map(String));
+  return [...new Set((expectClosed ?? []).filter(Boolean).map(String))].filter((id) => !got.has(id));
+}
+
 /** Una vuelta del monitor: lee los eventos nuevos hasta el último bloque. Nunca lanza (un fallo se reintenta en 5 min).
- *  true = acaba de quedar al día por primera vez (para avisar una sola vez). */
-export async function stepIl(st, provider, ids) {
+ *  Los eventos se piden SOLO al RPC en uso (privado): algunos RPC públicos devuelven una lista vacía en vez de un error
+ *  cuando el rango es grande, y se perderían re-centrados sin aviso. Al quedar al día verifica que cada NFT ya cerrada
+ *  (`expectClosed`) tenga su cierre leído; si falta alguno, empieza de nuevo con tramos más chicos (hasta 3 veces) y si
+ *  sigue faltando, la pérdida impermanente queda "sin dato" (no se da un número incompleto).
+ *  true = acaba de quedar al día y completa por primera vez (para avisar una sola vez). */
+export async function stepIl(st, provider, ids, expectClosed = []) {
   if (st.errAt && Date.now() - st.errAt < 5 * 60_000) return false;
   const was = !!st.ready;
   try {
     const latest = await provider.getBlockNumber();
-    st.ready = (await scanIl(st, { providers: [provider, ...fallbacks()], ids, toBlock: latest, budgetMs: was ? 5_000 : 8_000 })) || was;
+    const done = await scanIl(st, { providers: [provider], priceProviders: [provider, ...fallbacks()], ids, toBlock: latest, budgetMs: was ? 5_000 : 8_000 });
     st.errAt = null; st.err = null;
-    return st.ready && !was;
+    if (!done) return false; // la verificación solo con todo leído hasta el último bloque
+    const miss = missingCloses(st, expectClosed);
+    if ((miss.length || st.unknown > 0) && !st.incomplete) {
+      const tries = (st.tries ?? 0) + 1;
+      if (tries <= 3) {
+        const chunk = Math.max(500, Math.floor(Math.min(st.chunk ?? 50_000, st.maxChunk ?? 50_000) / 8));
+        Object.assign(st, newIl(st.from), { tries, chunk, maxChunk: chunk, ready: false, lastMiss: miss.slice(0, 12) });
+        return false;
+      }
+      st.incomplete = miss.length ? miss : ["retiros sin entrada"]; st.ready = true;
+      return !was;
+    }
+    st.ready = true;
+    return !was;
   } catch (e) { st.errAt = Date.now(); st.err = (e.shortMessage || e.message || String(e)).slice(0, 160); return false; }
 }
 
@@ -138,8 +163,9 @@ export function trackInterest(st, cur) {
 export function ilText(st, price, openUsd, label = "precio") {
   if (!st) return "";
   const sg = (v) => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(2)}`;
-  if (!st.ready) return ` · ${label}: pérdida impermanente calculando (eventos leídos hasta el bloque ${st.scanned}${st.err ? `; último error: ${st.err.slice(0, 80)}` : ""})`;
+  if (!st.ready) return ` · ${label}: pérdida impermanente calculando (eventos leídos hasta el bloque ${st.scanned}${st.tries ? `; lectura ${st.tries + 1}, la anterior no traía ${st.lastMiss?.length ?? 0} cierres` : ""}${st.err ? `; último error: ${st.err.slice(0, 80)}` : ""})`;
   if (price == null) return "";
+  if (st.incomplete) return ` · ${label}: pérdida impermanente sin dato (no se leyeron los eventos de ${st.incomplete.length} NFT${st.incomplete.length > 1 ? "s" : ""}: ${st.incomplete.slice(0, 4).join(", ")}; no se da un número incompleto)`;
   if (openUsd == null) return ` · ${label}: pérdida impermanente sin lectura en esta vuelta (faltan eventos de la NFT actual)`;
   const il = st.fixed + openUsd, rest = price - il;
   const MES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];

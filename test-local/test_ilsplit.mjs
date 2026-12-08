@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ethers } from "ethers";
-import { newIl, applyIlEvent, openIl, scanIl, trackInterest, ilText, IL_TOPICS } from "../server/ilsplit.mjs";
+import { newIl, applyIlEvent, openIl, scanIl, stepIl, missingCloses, trackInterest, ilText, IL_TOPICS } from "../server/ilsplit.mjs";
 import { NLP } from "../server/neutrallp.mjs";
 import { rangeTicks, amountsFor } from "../server/revertloan.mjs";
 const near = (a, b, t = 1e-6) => assert.ok(Math.abs(a - b) <= t * Math.max(1, Math.abs(b)), `${a} ≉ ${b}`);
@@ -89,4 +89,19 @@ assert.ok(calls > 3, "achicó el tramo tras el rechazo");
 near(s2.fixed, classic, 1e-6); assert.equal(s2.closes, 1); assert.ok(!s2.nfts["99"], "la NFT de otra posición no se lee");
 s2.ready = true;
 near(openIl(s2, "12", am1, { eth: eth1, btc }, L), 0, 1e-4); // redondeo de las cantidades enteras del evento
+
+// RPC que devuelve una lista VACÍA (sin error) cuando el rango pasa de 3000 bloques: la primera lectura pierde el cierre de
+// #11; la verificación lo detecta, vuelve a leer con tramos chicos y queda completa
+const silent = { ...mock, async getLogs(f) { if (f.toBlock - f.fromBlock + 1 > 3000) return []; return mock.getLogs(f); }, async getBlockNumber() { return 6000; } };
+const s3 = newIl(900); s3.chunk = 50_000;
+for (let i = 0; i < 20 && !(s3.ready); i++) await stepIl(s3, silent, ["11", "12"], ["11"]);
+assert.ok(s3.ready && !s3.incomplete, JSON.stringify({ ready: s3.ready, inc: s3.incomplete, tries: s3.tries }));
+assert.ok(s3.tries >= 1, "hubo que volver a leer"); near(s3.fixed, classic, 1e-6);
+assert.deepEqual(missingCloses(s3, ["11"]), []);
+// si nunca aparece el cierre: tras 3 lecturas queda "sin dato", sin número
+const never = { ...mock, async getLogs(f) { return (await mock.getLogs(f)).filter((l) => l.topics[0] !== IL_TOPICS[1]); }, async getBlockNumber() { return 6000; } };
+const s4 = newIl(900);
+for (let i = 0; i < 40 && !s4.ready; i++) await stepIl(s4, never, ["11", "12"], ["11"]);
+assert.ok(s4.ready && s4.incomplete?.includes("11")); assert.equal(openIl(s4, "12", am1, { eth: eth1, btc }, L), null);
+assert.ok(ilText(s4, -10, null).includes("sin dato"));
 console.log("test_ilsplit OK · pérdida impermanente de +2 % ETH/BTC a ±2.5 %:", classic.toFixed(4), "USD por", V(h, eth0).toFixed(2), "USD de LP");
