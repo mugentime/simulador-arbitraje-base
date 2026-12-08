@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ethers } from "ethers";
-import { newIl, applyIlEvent, openIl, scanIl, stepIl, missingCloses, trackInterest, ilText, IL_TOPICS } from "../server/ilsplit.mjs";
+import { blockAtTime, newIl, applyIlEvent, openIl, scanIl, stepIl, missingCloses, trackInterest, ilText, IL_TOPICS } from "../server/ilsplit.mjs";
 import { NLP } from "../server/neutrallp.mjs";
 import { rangeTicks, amountsFor } from "../server/revertloan.mjs";
 const near = (a, b, t = 1e-6) => assert.ok(Math.abs(a - b) <= t * Math.max(1, Math.abs(b)), `${a} ≉ ${b}`);
@@ -104,4 +104,10 @@ const s4 = newIl(900);
 for (let i = 0; i < 40 && !s4.ready; i++) await stepIl(s4, never, ["11", "12"], ["11"]);
 assert.ok(s4.ready && s4.incomplete?.includes("11")); assert.equal(openIl(s4, "12", am1, { eth: eth1, btc }, L), null);
 assert.ok(ilText(s4, -10, null).includes("sin dato"));
+
+// bloque por fecha con bloques de 0.2 s (Base hoy): debe dar el último bloque antes de la fecha pedida
+const chain = { async getBlock(b) { const n = b === "latest" ? 10_000_000 : b; return { number: n, timestamp: 1_700_000_000 + Math.floor(n / 5) }; } };
+const want = 1_700_000_000 + 1_500_000; // bloque 7.5 M
+const got = await blockAtTime(chain, want * 1000, 0);
+assert.ok(got < 7_500_000 && got >= 7_499_990, `bloque ${got}`);
 console.log("test_ilsplit OK · pérdida impermanente de +2 % ETH/BTC a ±2.5 %:", classic.toFixed(4), "USD por", V(h, eth0).toFixed(2), "USD de LP");
