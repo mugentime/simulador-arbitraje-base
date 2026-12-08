@@ -16,3 +16,13 @@ o = hedgeNeed(-0.04, -0.05, 1500, 4); assert.equal(o.isBuy, true); assert.equal(
 o = hedgeNeed(-0.06, 0, 1500, 4); assert.equal(o.sz, 0.06);
 const p = perf(101, 100, Date.now() - 2 * 86400_000); assert.ok(Math.abs(p.perDay - 0.5) < 1e-6);
 console.log("test_beefyhedge OK");
+// depósitos: base 100 por 2 días, +50 al día 1 → base 150, promedio 125; resultado sobre el promedio
+{
+  const { capitalBase } = await import("../server/beefyhedge.mjs");
+  const t0 = 0, D = 86400_000;
+  const cb = capitalBase(100, t0, [{ t: D, usd: 50 }], 2 * D);
+  assert.equal(cb.base, 150); assert.equal(cb.avg, 125); assert.equal(cb.n, 1); assert.equal(cb.addUsd, 50);
+  const q = perf(152.5, cb.base, t0, 2 * D, cb.avg); assert.ok(Math.abs(q.pct - 2) < 1e-9 && Math.abs(q.perDay - 1) < 1e-9);
+  assert.equal(capitalBase(100, t0, [], D).avg, 100);
+  console.log("test_beefyhedge depósitos OK");
+}

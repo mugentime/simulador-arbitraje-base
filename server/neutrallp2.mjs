@@ -110,8 +110,9 @@ export function fixDeposit1115(s) {
 
 export class NeutralLp2 {
   /** peer: instancia de la v1 (NeutralLp); si existe se usa su proveedor, que ya maneja RPC privados y cambio por fallas. */
-  constructor({ executor, provider, store, diag, peer, arcadia }) {
+  constructor({ executor, provider, store, diag, peer, arcadia, beefy }) {
     this.x = executor; this._p = provider; this.store = store; this.diag = diag; this.peer = peer ?? null;
+    this._beefy = beefy ?? null; // lp-beefy-op (instancia o función): destino del depósito con NLP_ADD_TO=beefy-op (Jose 2026-12-08)
     this._arcadia = arcadia ?? null; // lp-neutral3 (instancia o función que la devuelve): destino del depósito con NLP_ADD_TO=arcadia
     this.cfg = {
       tag: process.env.NLP2_OPEN || null,
@@ -139,7 +140,7 @@ export class NeutralLp2 {
       addMinUsd: Number(process.env.NLP2_ADD_MIN_USD ?? 20), // si la wallet tiene menos que el depósito completo, mete lo que haya desde este mínimo
       addWaitH: Number(process.env.NLP2_ADD_WAIT_H ?? 4), // cuánto espera el depósito a que el fondeo complete el objetivo
       addOwedMaxUsd: Number(process.env.NLP2_ADD_OWED_MAX_USD ?? process.env.NLP2_ADD_USD ?? 0), // tope de lo que se arrastra de días anteriores
-      addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original" o "arcadia" (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
+      addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original", "arcadia" o "beefy-op" (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
       newManager: process.env.NLP2_NEW_MANAGER || null, // etiqueta: sin posición abierta, despliega el contrato de esta versión
     };
     this.busy = false; this.timer = null; this.lastLine = 0; this.lastRates = 0; this.lastRateAlert = 0;
@@ -410,8 +411,8 @@ export class NeutralLp2 {
       if (now - (this.s.addWaitNoteAt ?? 0) > 6 * 3600_000) { this.s.addWaitNoteAt = now; await this.note(`depósito de $${target}: esperando fondeo · USDC en la wallet $${inWallet.toFixed(2)}${inMgr > 0.005 ? ` + $${inMgr.toFixed(2)} en el contrato` : ""} (mínimo $${cfg.addMinUsd})`); }
       return false;
     }
-    // depósito del día dirigido a la original o a la arcadia: mismo calendario, mismo fondeo y misma cuenta de lo que queda debiendo
-    if (cfg.addTo === "original" || cfg.addTo === "arcadia") {
+    // depósito del día dirigido a la original, a la arcadia o a la beefy-op: mismo calendario, mismo fondeo y misma cuenta de lo que queda debiendo
+    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op") {
       const done = await this.addToPeer(target, inWallet, cfg.addTo);
       if (done !== null) return done;
     }
@@ -426,18 +427,19 @@ export class NeutralLp2 {
     return this.compound(r, { extraUsd: inMgr + Number(usdcIn) / 1e6, usdcIn, force: true });
   }
 
+  get beefy() { return typeof this._beefy === "function" ? this._beefy() : this._beefy; }
   get arcadia() { return typeof this._arcadia === "function" ? this._arcadia() : this._arcadia; }
   set arcadia(v) { this._arcadia = v; }
 
-  /** Manda el depósito del día a la original o a la arcadia (`who`). true = hecho; false = pospuesto (reintenta); null = esa
+  /** Manda el depósito del día a la original, a la arcadia o a la beefy-op (`who`). true = hecho; false = pospuesto (reintenta); null = esa
    *  posición no puede recibir (contrato anterior o sin posición) y el depósito entra a la espejo, con aviso. */
   async addToPeer(target, inWallet, who = "original") {
-    const cfg = this.cfg, now = Date.now(), p = who === "arcadia" ? this.arcadia : this.peer;
+    const cfg = this.cfg, now = Date.now(), p = who === "arcadia" ? this.arcadia : who === "beefy-op" ? this.beefy : this.peer;
     this.s.lastCompoundTry = now;
     const res = p?.depositFromWallet ? await p.depositFromWallet(Math.min(target, inWallet)) : { ok: false, why: `la ${who} no está activa`, fatal: true };
     if (res.ok) {
       this.s.addAt = Date.now();
-      const kN = who === "arcadia" ? "routed3" : "routed", kU = who === "arcadia" ? "routedUsd3" : "routedUsd";
+      const kN = who === "arcadia" ? "routed3" : who === "beefy-op" ? "routedOp" : "routed", kU = who === "arcadia" ? "routedUsd3" : who === "beefy-op" ? "routedUsdOp" : "routedUsd";
       this.s[kN] = (this.s[kN] ?? 0) + 1; this.s[kU] = (this.s[kU] ?? 0) + res.usd;
       const short = target - res.usd;
       this.s.addOwedUsd = short >= 0.5 ? +Math.min(cfg.addOwedMaxUsd, short).toFixed(2) : 0;

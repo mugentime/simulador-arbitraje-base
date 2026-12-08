@@ -395,7 +395,7 @@ async function ensureNeutralLp2(exec, p) {
   if (CHAIN_CFG.key !== "base" || process.env.NLP2 === "0") return;
   if (!neutralLp2) {
     if (!process.env.NLP2_OPEN && !(await store.get("nlp2"))?.tokenId) return;
-    neutralLp2 = new NeutralLp2({ executor: exec, provider: p, store, diag, peer: neutralLp, arcadia: () => neutralLp3 }); await neutralLp2.init();
+    neutralLp2 = new NeutralLp2({ executor: exec, provider: p, store, diag, peer: neutralLp, arcadia: () => neutralLp3, beefy: () => beefyHedge }); await neutralLp2.init();
     neutralLp2.fund = new MirrorFund({ executor: exec, provider: p, store, diag, strategy: () => strategy }); await neutralLp2.fund.init();
     neutralLp2.start();
     await diag(`lp-neutral2: activo · ${neutralLp2.s.tokenId ? `vigila #${neutralLp2.s.tokenId}` : `apertura ${neutralLp2.cfg.tag} ($${neutralLp2.cfg.usd})`} · cada ${neutralLp2.cfg.everyS} s · XLend ${neutralLp2.cfg.a} / Revert ${neutralLp2.cfg.r} · disparadores Revert ${neutralLp2.cfg.revertTrigger} XLend ${neutralLp2.cfg.xlendTrigger} emergencia ${neutralLp2.cfg.emergency}`);
