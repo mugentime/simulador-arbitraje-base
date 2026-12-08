@@ -18,6 +18,7 @@ import fs from "node:fs";
 import { ethers } from "ethers";
 import { rangeTicks, amountsFor, recenterDue, rangeWidthOff } from "./revertloan.mjs";
 import { NLP, token0Share, recordCollected, trackCapital, avgCapital } from "./neutrallp.mjs";
+import { newIl, stepIl, openIl, trackInterest, ilText, blockAtTime } from "./ilsplit.mjs";
 
 const ART = JSON.parse(fs.readFileSync(new URL("./artifacts/NeutralLpManagerV3.json", import.meta.url)));
 
@@ -272,10 +273,23 @@ export class NeutralLp3 {
     await this.send(`fondeo: ${ethers.formatEther(ethIn)} ETH → ≈ $${want.toFixed(2)} USDC para completar la apertura`, { to: NLP.ROUTER, data, value: ethIn });
   }
 
+  /** Pérdida impermanente medida desde la apertura actual (ilsplit.mjs): solo lee eventos y precios, nunca envía nada. */
+  async ilStep() {
+    if (!this.s.openedAt || !this.s.tokenId) return;
+    if (!this.s.il || this.s.il.openedAt !== this.s.openedAt) {
+      try { this.s.il = { ...newIl(await blockAtTime(this.provider, this.s.openedAt)), openedAt: this.s.openedAt }; } catch { return; }
+    }
+    const st = this.s.il, ids = [this.s.tokenId, ...(this.s.history ?? []).filter((h) => h.t >= this.s.openedAt).flatMap((h) => [h.from, h.to])];
+    if (await stepIl(st, this.provider, ids)) await this.note(`pérdida impermanente medida desde la apertura (bloque ${st.from}): fija en ${st.closes} cierres de NFT $${st.fixed.toFixed(2)}${st.unknown ? ` · ${st.unknown} retiros de NFTs sin entrada leída (no se cuentan)` : ""} · la abierta sale en cada línea`);
+  }
+
   async monitor() {
+    await this.ilStep();
     const r = await this.read(), cfg = this.cfg;
     trackCapital(this.s);
-    this.s.last = { t: Date.now(), arc: r.h.arc, arcOpen: r.h.arcOpen, xlend: r.h.xlend, lp: r.lp, debtUsd: Number(r.debt) / 1e8 * r.btc, dWUsd: Number(r.dW) / 1e18 * r.pr.eth, aBUsd: Number(r.aB) / 1e8 * r.btc, aU: r.aU, fees: r.feesUsd, net: r.net, equity: r.equity, eth: r.pr.eth, btc: r.btc, inRange: r.inRange, tick: r.pr.tick };
+    if (this.s.il) trackInterest(this.s.il, { t: Date.now(), actions: this.s.actions, id: this.s.tokenId, parts: { debt: [Number(r.debt), r.btc / 1e8, -1], dW: [Number(r.dW), r.pr.eth / 1e18, -1], aB: [Number(r.aB), r.btc / 1e8, 1], aU: [r.aU, 1, 1] } });
+    const ilOpen = r.pos ? openIl(this.s.il, this.s.tokenId, r.am, { eth: r.pr.eth, btc: r.btc }, Number(r.pos.liquidity)) : null;
+    this.s.last = { t: Date.now(), arc: r.h.arc, arcOpen: r.h.arcOpen, xlend: r.h.xlend, lp: r.lp, debtUsd: Number(r.debt) / 1e8 * r.btc, dWUsd: Number(r.dW) / 1e18 * r.pr.eth, aBUsd: Number(r.aB) / 1e8 * r.btc, aU: r.aU, fees: r.feesUsd, net: r.net, equity: r.equity, eth: r.pr.eth, btc: r.btc, inRange: r.inRange, tick: r.pr.tick, ilOpen };
     this.s.minArc = Math.min(this.s.minArc ?? Infinity, r.h.arc); this.s.minXlend = Math.min(this.s.minXlend ?? Infinity, r.h.xlend);
     if (Date.now() - this.lastLine > 30 * 60_000) { this.lastLine = Date.now(); console.log(`${new Date().toISOString()} ${this.line()}`); }
 
@@ -548,7 +562,7 @@ export class NeutralLp3 {
     const e = this.s.entry;
     const days = (Date.now() - (this.s.openedAt ?? Date.now())) / 86400_000, avg = avgCapital(this.s);
     const gain = e ? l.equity - e.usd : 0;
-    return `lp-neutral3: #${this.s.tokenId} · LP $${l.lp.toFixed(2)} ${l.inRange ? "en rango" : "FUERA de rango"} · Arcadia deuda $${l.debtUsd.toFixed(2)} salud ${l.arc.toFixed(3)} (abrir ${l.arcOpen.toFixed(3)}) · XLend colateral USDC $${l.aU.toFixed(2)} + cbBTC $${l.aBUsd.toFixed(2)} deuda WETH $${l.dWUsd.toFixed(2)} salud ${l.xlend.toFixed(3)} · neto ETH $${l.net.eth.toFixed(2)} BTC $${l.net.btc.toFixed(2)}${l.fees != null ? ` · comisiones por cobrar $${l.fees.toFixed(3)} · cobradas $${(this.s.feesCollectedUsd ?? 0).toFixed(3)}` : ""} · capital $${l.equity.toFixed(2)}${e ? ` (depositado $${e.usd}, ${gain >= 0 ? "+" : "−"}$${Math.abs(gain).toFixed(2)} en ${days.toFixed(1)} d; capital promedio $${avg.toFixed(2)})` : ""} · ETH $${l.eth.toFixed(0)} BTC $${l.btc.toFixed(0)} · re-centrados ${this.s.recenters} traspasos ${this.s.transfers} desapalancamientos ${this.s.deleverages}`;
+    return `lp-neutral3: #${this.s.tokenId} · LP $${l.lp.toFixed(2)} ${l.inRange ? "en rango" : "FUERA de rango"} · Arcadia deuda $${l.debtUsd.toFixed(2)} salud ${l.arc.toFixed(3)} (abrir ${l.arcOpen.toFixed(3)}) · XLend colateral USDC $${l.aU.toFixed(2)} + cbBTC $${l.aBUsd.toFixed(2)} deuda WETH $${l.dWUsd.toFixed(2)} salud ${l.xlend.toFixed(3)} · neto ETH $${l.net.eth.toFixed(2)} BTC $${l.net.btc.toFixed(2)}${l.fees != null ? ` · comisiones por cobrar $${l.fees.toFixed(3)} · cobradas $${(this.s.feesCollectedUsd ?? 0).toFixed(3)}` : ""} · capital $${l.equity.toFixed(2)}${e ? ` (depositado $${e.usd}, ${gain >= 0 ? "+" : "−"}$${Math.abs(gain).toFixed(2)} en ${days.toFixed(1)} d; capital promedio $${avg.toFixed(2)})` : ""}${e && this.s.il && l.fees != null ? ilText(this.s.il, gain - l.fees - (this.s.feesCollectedUsd ?? 0), l.ilOpen ?? null, "precio desde la apertura") : ""} · ETH $${l.eth.toFixed(0)} BTC $${l.btc.toFixed(0)} · re-centrados ${this.s.recenters} traspasos ${this.s.transfers} desapalancamientos ${this.s.deleverages}`;
   }
   view() { return { ready: true, manager: this.s.manager, account: this.s.account, tokenId: this.s.tokenId, entry: this.s.entry, last: this.s.last, minArc: this.s.minArc, minXlend: this.s.minXlend, recenters: this.s.recenters, transfers: this.s.transfers, deleverages: this.s.deleverages, events: this.s.events.slice(0, 30), line: this.line(), cfg: { ...this.cfg, minEth: this.cfg.minEth.toString() } }; }
 }
