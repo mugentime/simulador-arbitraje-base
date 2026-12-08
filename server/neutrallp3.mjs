@@ -18,7 +18,7 @@ import fs from "node:fs";
 import { ethers } from "ethers";
 import { rangeTicks, amountsFor, recenterDue, rangeWidthOff } from "./revertloan.mjs";
 import { NLP, token0Share, recordCollected, trackCapital, avgCapital } from "./neutrallp.mjs";
-import { newIl, stepIl, openIl, trackInterest, ilText, blockAtTime } from "./ilsplit.mjs";
+import { newIl, stepIl, openIl, trackInterest, ilText, blockAtTime, IL_VERSION } from "./ilsplit.mjs";
 
 const ART = JSON.parse(fs.readFileSync(new URL("./artifacts/NeutralLpManagerV3.json", import.meta.url)));
 
@@ -276,11 +276,12 @@ export class NeutralLp3 {
   /** Pérdida impermanente medida desde la apertura actual (ilsplit.mjs): solo lee eventos y precios, nunca envía nada. */
   async ilStep() {
     if (!this.s.openedAt || !this.s.tokenId) return;
-    if (!this.s.il || this.s.il.openedAt !== this.s.openedAt) {
+    if (!this.s.il || this.s.il.openedAt !== this.s.openedAt || this.s.il.v !== IL_VERSION) {
       try { this.s.il = { ...newIl(await blockAtTime(this.provider, this.s.openedAt)), openedAt: this.s.openedAt }; } catch { return; }
     }
-    const st = this.s.il, ids = [this.s.tokenId, ...(this.s.history ?? []).filter((h) => h.t >= this.s.openedAt).flatMap((h) => [h.from, h.to])];
-    if (await stepIl(st, this.provider, ids)) await this.note(`pérdida impermanente medida desde la apertura (bloque ${st.from}): fija en ${st.closes} cierres de NFT $${st.fixed.toFixed(2)}${st.unknown ? ` · ${st.unknown} retiros de NFTs sin entrada leída (no se cuentan)` : ""} · la abierta sale en cada línea`);
+    const hist = (this.s.history ?? []).filter((h) => h.t >= this.s.openedAt);
+    const st = this.s.il, ids = [this.s.tokenId, ...hist.flatMap((h) => [h.from, h.to])];
+    if (await stepIl(st, this.provider, ids, hist.map((h) => h.from))) await this.note(st.incomplete ? `pérdida impermanente: SIN DATO · no se leyeron los cierres de ${st.incomplete.join(", ")} tras 3 lecturas` : `pérdida impermanente medida desde la apertura (bloque ${st.from}): fija en ${st.closes} cierres de NFT $${st.fixed.toFixed(2)} · todos los re-centrados leídos · la abierta sale en cada línea`);
   }
 
   async monitor() {

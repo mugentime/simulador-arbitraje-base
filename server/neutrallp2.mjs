@@ -23,7 +23,7 @@ import { ethers } from "ethers";
 import { rangeTicks, amountsFor, recenterDue, rebalanceSwap, rangeWidthOff } from "./revertloan.mjs";
 import { owedFromLog } from "./mirrorfund.mjs";
 import { NLP, openSizing, token0Share, recordCollected, feeTotals, feeText, lpAtPool, baseText, baseResult, compoundSizing, afterCompound, COMPOUND_HAIRCUT, trackCapital, avgCapital } from "./neutrallp.mjs";
-import { newIl, stepIl, openIl, trackInterest, ilText } from "./ilsplit.mjs";
+import { newIl, stepIl, openIl, trackInterest, ilText, IL_VERSION } from "./ilsplit.mjs";
 
 const ART = JSON.parse(fs.readFileSync(new URL("./artifacts/NeutralLpManagerV2.json", import.meta.url)));
 
@@ -302,9 +302,10 @@ export class NeutralLp2 {
   /** Pérdida impermanente medida desde el inicio común (ilsplit.mjs): solo lee eventos y precios, nunca envía nada. */
   async ilStep() {
     if (!this.s.base?.block) return;
-    const st = (this.s.il ??= newIl(this.s.base.block));
-    const ids = [NLP2.OPEN_ID, this.s.tokenId, ...(this.s.history ?? []).flatMap((h) => [h.from, h.to])];
-    if (await stepIl(st, this.provider, ids)) await this.note(`pérdida impermanente medida desde el inicio común (bloque ${st.from}): fija en ${st.closes} cierres de NFT $${st.fixed.toFixed(2)}${st.unknown ? ` · ${st.unknown} retiros de NFTs sin entrada leída (no se cuentan)` : ""} · la abierta sale en cada línea`);
+    if (this.s.il?.v !== IL_VERSION) this.s.il = newIl(this.s.base.block);
+    const st = this.s.il, hist = this.s.history ?? [];
+    const ids = [NLP2.OPEN_ID, this.s.tokenId, ...hist.flatMap((h) => [h.from, h.to])];
+    if (await stepIl(st, this.provider, ids, hist.map((h) => h.from))) await this.note(st.incomplete ? `pérdida impermanente: SIN DATO · no se leyeron los cierres de ${st.incomplete.join(", ")} tras 3 lecturas` : `pérdida impermanente medida desde el inicio común (bloque ${st.from}): fija en ${st.closes} cierres de NFT $${st.fixed.toFixed(2)} · todos los re-centrados leídos · la abierta sale en cada línea`);
   }
 
   async monitor() {
