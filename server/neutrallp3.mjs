@@ -152,6 +152,26 @@ export function withdrawPlan3Trim(st, usd, { k = 1.012, minLeft = 25, ...o } = {
   return { ...plan, trimUsd: +S.toFixed(2), usdcIn: +(S * k).toFixed(2), swapCostUsd: +(S * (k - 1)).toFixed(2) };
 }
 
+/** Rebalanceo + apalancamiento sin capital nuevo (Jose 2026-12-09: "haz ambas, rebalancea, pero no demasiado, para eso tenemos la
+ *  automatización, y el resto apalancamiento"). Un solo rebuild con flash de cbBTC:
+ *    · pide W de WETH en XLend; cambia s de WETH por cbBTC (rebalanceo: el neto ETH baja s y el neto BTC sube s);
+ *    · el resto del WETH (W − s = w0·ΔV) entra al LP con su cbBTC ((1 − w0)·ΔV) → el LP crece ΔV (apalancamiento);
+ *    · E de cbBTC va de colateral a XLend (E < 0: sale de XLend); la deuda de Arcadia cambia ΔD = (1 − w0)·ΔV + E − s.
+ *  Se eligen ΔV y E para que XLend quede en hx y Arcadia en g (las dos saludes en su objetivo). s = rho × neto ETH.
+ *  Montos en USD; arcLiq / arcUsed = valor de liquidación y margen usado de Arcadia (su salud = arcLiq / arcUsed). */
+export function releverPlan3({ lp, w0, xCollLt, xDebt, arcLiq, arcUsed, netEth, netBtc }, { rho = 0.4, hx = 1.09, g = 1.25, ltB = NLP3.LT_BTC, minUsd = 3 } = {}) {
+  if (!(lp > 0) || !(w0 > 0 && w0 < 1)) return { ok: false, why: "sin LP o fuera de rango" };
+  const s = rho * netEth; // > 0: WETH → cbBTC
+  const a = (hx * (xDebt + s) - xCollLt) / ltB, b = hx * w0 / ltB;
+  const den = arcLiq / lp - g * (1 - w0 + b);
+  if (!(Math.abs(den) > 1e-9)) return { ok: false, why: "sistema sin solución" };
+  const dV = (g * (arcUsed - s + a) - arcLiq) / den;
+  if (!(dV >= minUsd)) return { ok: false, why: `con ese rebalanceo (${(rho * 100).toFixed(0)} % del neto ETH) no queda espacio para apalancar (ΔLP $${dV.toFixed(2)})` };
+  const E = a + b * dV, W = w0 * dV + s, dD = (1 - w0) * dV + E - s;
+  const arcAfter = (arcLiq * (lp + dV) / lp) / (arcUsed + dD), hxAfter = (xCollLt + ltB * E) / (xDebt + W);
+  return { ok: true, s, dV, E, W, dD, arcAfter, hxAfter, netEthAfter: netEth - s, netBtcAfter: netBtc + s, lpAfter: lp + dV };
+}
+
 export class NeutralLp3 {
   constructor({ executor, provider, store, diag, peer }) {
     this.x = executor; this._p = provider; this.store = store; this.diag = diag; this.peer = peer ?? null;
@@ -165,6 +185,9 @@ export class NeutralLp3 {
       cooldownMin: Number(env("RECENTER_COOLDOWN_MIN", 30)),
       arcTrigger: Number(env("ARC_TRIGGER", 1.12)), // salud de liquidación de Arcadia (al abrir ≈ 0.9408 / 0.78 = 1.206)
       arcTarget: Number(env("ARC_TARGET", 1.18)),
+      relever: env("RELEVER", null), // etiqueta: una vez, rebalanceo + apalancamiento sin capital nuevo (releverPlan3)
+      releverRho: Number(env("RELEVER_REBAL", 0.4)), // fracción del neto ETH que se rebalancea
+      releverDry: String(env("RELEVER_DRY", "1")) !== "0", // 1 = solo ensayo
       arcFloor: Number(env("ARC_FLOOR", 1.02)), // valor de colateral / margen usado (Arcadia no presta por debajo de 1)
       xlendTrigger: Number(env("XLEND_TRIGGER", 1.05)),
       xlendFloor: Number(env("XLEND_FLOOR", 1.06)),
@@ -386,8 +409,55 @@ export class NeutralLp3 {
     if (!this.rehearsed && r.inRange) { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
     // 2d) una vez por arranque, si el depósito del día se toma de la arcadia (NLP_ADD_FROM=arcadia): ensayo del desapalancamiento del retiro
     if (!this.wdRehearsed && r.inRange && String(process.env.NLP_ADD_FROM ?? "").trim().toLowerCase() === "arcadia") { this.wdRehearsed = true; await this.rehearseWithdraw(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
+    // 2e) rebalanceo + apalancamiento sin capital nuevo, una vez por etiqueta (NLP3_RELEVER); NLP3_RELEVER_DRY=1 solo ensaya
+    if (cfg.relever && r.inRange && !this.s.runs[`relever:${cfg.relever}`]?.done && !rangeWidthOff(Number(r.pos.tickLower), Number(r.pos.tickUpper), cfg.rangePct)) { if (await this.relever(r, cfg.relever)) return; }
     // 3) depósito periódico
     if (cfg.addUsd > 0 && r.inRange && Date.now() - (this.s.addAt ?? this.s.openedAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
+  }
+
+  /** Plan y transacción del rebalanceo + apalancamiento contra el estado leído. */
+  releverTx(r) {
+    const cfg = this.cfg, w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper));
+    const g = Math.max(cfg.arcTarget, cfg.arcTrigger + 0.04), hx = cfg.xlendTarget;
+    const usd = (sat) => Number(sat) / 1e8 * r.btc;
+    const plan = releverPlan3({ lp: r.lp, w0, xCollLt: r.xCollLt, xDebt: r.xDebt, arcLiq: usd(r.arcLiq), arcUsed: usd(r.arcUsed), netEth: r.net.eth, netBtc: r.net.btc }, { rho: cfg.releverRho, hx, g });
+    if (!plan.ok) return { plan };
+    const sellEth = plan.s >= 0, sAbs = Math.abs(plan.s), k = 1 - cfg.slipBps / 1e4;
+    const swapAmountIn = sellEth ? BigInt(Math.floor(sAbs / r.pr.eth * 1e18)) : BigInt(Math.floor(sAbs / r.btc * 1e8));
+    const swapMinOut = sellEth ? BigInt(Math.floor(sAbs / r.btc * 1e8 * k)) : BigInt(Math.floor(sAbs / r.pr.eth * 1e18 * k));
+    const btcLp = (1 - w0) * plan.dV, flash = r.debt * 1003n / 1000n + BigInt(Math.floor((btcLp + Math.max(0, plan.E)) / r.btc * 1e8 * 1.02));
+    const tx = this.mgr("rebuild", [this.args({
+      borrowWeth: BigInt(Math.floor(plan.W / r.pr.eth * 1e18)),
+      supplyBtc: plan.E > 0 ? BigInt(Math.floor(plan.E / r.btc * 1e8)) : 0n,
+      withdrawBtc: plan.E < 0 ? BigInt(Math.floor(-plan.E / r.btc * 1e8)) : 0n,
+      sellToken0: sellEth, swapAmountIn: sAbs >= 0.5 ? swapAmountIn : 0n, swapMinOut: sAbs >= 0.5 ? swapMinOut : 0n,
+    }), flash]);
+    return { plan, tx, w0, g, hx };
+  }
+  /** Rebalanceo + apalancamiento (NLP3_RELEVER=<etiqueta>): ensayo siempre; envío solo con NLP3_RELEVER_DRY=0. true = actuó. */
+  async relever(r, tag) {
+    const cfg = this.cfg, run = (this.s.runs[`relever:${tag}`] ??= { tries: 0 });
+    if (r.h.arc < cfg.arcTrigger || r.h.xlend < cfg.xlendTrigger) { if (!run.waitNoted) { run.waitNoted = true; await this.note(`rebalanceo + apalancamiento ${tag}: espera · saludes bajo su disparador (Arcadia ${r.h.arc.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})`); } return false; }
+    const { plan, tx, w0, g, hx } = this.releverTx(r);
+    const head = `rebalanceo + apalancamiento ${tag}`;
+    if (!plan.ok) { if (!run.noPlanNoted) { run.noPlanNoted = true; await this.note(`${head}: no aplica · ${plan.why}`); } return false; }
+    const text = `rebalancea ${(cfg.releverRho * 100).toFixed(0)} % del neto ETH (${plan.s >= 0 ? "WETH → cbBTC" : "cbBTC → WETH"} $${Math.abs(plan.s).toFixed(2)}) · LP $${r.lp.toFixed(2)} → $${plan.lpAfter.toFixed(2)} (+$${plan.dV.toFixed(2)}, WETH ${(w0 * 100).toFixed(0)} %) · deuda WETH +$${plan.W.toFixed(2)} · cbBTC a XLend ${plan.E >= 0 ? "+" : "−"}$${Math.abs(plan.E).toFixed(2)} · deuda Arcadia ${plan.dD >= 0 ? "+" : "−"}$${Math.abs(plan.dD).toFixed(2)} · salud Arcadia ${r.h.arc.toFixed(3)} → ${plan.arcAfter.toFixed(3)} (objetivo ${g.toFixed(3)}), XLend ${r.h.xlend.toFixed(3)} → ${plan.hxAfter.toFixed(3)} (objetivo ${hx}) · neto ETH $${r.net.eth.toFixed(2)} → $${plan.netEthAfter.toFixed(2)}, BTC $${r.net.btc.toFixed(2)} → $${plan.netBtcAfter.toFixed(2)} · capital $${r.equity.toFixed(2)} (no cambia, salvo el costo del cambio)`;
+    try { await this.sim(tx); } catch (e) { if (!run.simNoted) { run.simNoted = true; await this.note(`${head}: NO SIMULA · ${errText(e)} · ${text} · no se envió nada`); } return false; }
+    if (cfg.releverDry) { if (!this.releverRehearsed) { this.releverRehearsed = true; await this.note(`${head}: ensayo SIMULA BIEN · ${text} · no se envió nada (NLP3_RELEVER_DRY=1)`); } return false; }
+    if (run.tries >= 2) return false;
+    run.tries++;
+    await this.note(`${head}: ensayo OK · ${text} · se envía`);
+    try {
+      const rc = await this.send(`${head}: rebuild con flashloan`, tx);
+      recordCollected(this.s, { from: this.s.tokenId, rc, eth: r.pr.eth, btc: r.btc });
+      run.done = true; run.at = Date.now(); await this.save();
+      const n = await this.read().catch(() => null);
+      await this.note(`${head} HECHO${n ? ` · LP $${n.lp.toFixed(2)} · salud Arcadia ${n.h.arc.toFixed(3)} XLend ${n.h.xlend.toFixed(3)} · neto ETH $${n.net.eth.toFixed(2)} BTC $${n.net.btc.toFixed(2)} · capital $${n.equity.toFixed(2)} (antes $${r.equity.toFixed(2)})` : ""}`);
+    } catch (e) {
+      if (/sin recibo/.test(e.message || "")) run.done = true; // no se repite a ciegas
+      await this.note(`${head} falló (${run.tries}/2) · ${(e.shortMessage || e.message).slice(0, 180)}${run.done ? " · no se repite (revisar a mano)" : ""}`);
+    }
+    return true;
   }
 
   /** Re-centra: deja el inventario neutral (WETH = deuda WETH) y acuña el rango nuevo; las comisiones quedan dentro. */

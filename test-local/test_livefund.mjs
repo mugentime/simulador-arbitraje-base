@@ -51,3 +51,17 @@ assert.ok(t.hx > 1.06, `salud XLend ${t.hx}`);
 assert.equal(withdrawPlan3Trim(arc, 50).trimUsd, 0);
 const max = (fn) => { let lo = 0, hi = 121; for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (fn(arc, m).ok) lo = m; else hi = m; } return lo; };
 console.log("ok arcadia con compra de cbBTC", { maxSin: +max(withdrawPlan3).toFixed(2), maxCon: +max(withdrawPlan3Trim).toFixed(2), trimUsd: t.trimUsd, usdcIn: t.usdcIn, costo: t.swapCostUsd, frac: +t.frac.toFixed(3), hx: +t.hx.toFixed(3) });
+
+// rebalanceo + apalancamiento de la arcadia (estado 9 dic 17:47 UTC): LP $151.52 (WETH ~76 %), XLend coll·lt $68.44 deuda $42.02,
+// Arcadia deuda $116.31 salud 1.205, neto ETH +$72.97 BTC −$77.68
+import { releverPlan3 } from "../server/neutrallp3.mjs";
+const rs = { lp: 151.52, w0: 0.759, xCollLt: 68.44, xDebt: 42.02, arcUsed: 118.31, arcLiq: 118.31 * 1.205, netEth: 72.97, netBtc: -77.68 };
+const rp = releverPlan3(rs, { rho: 0.4, hx: 1.09, g: 1.25 });
+assert.ok(rp.ok, JSON.stringify(rp));
+assert.ok(Math.abs(rp.hxAfter - 1.09) < 1e-6 && Math.abs(rp.arcAfter - 1.25) < 1e-6, JSON.stringify(rp));
+assert.ok(rp.dV > 0 && rp.netEthAfter < rs.netEth && rp.netBtcAfter > rs.netBtc);
+// la suma de los netos no cambia (el cambio solo pasa ETH a BTC)
+assert.ok(Math.abs(rp.netEthAfter + rp.netBtcAfter - (rs.netEth + rs.netBtc)) < 1e-9);
+// rebalancear todo no deja espacio para apalancar con estas saludes
+assert.equal(releverPlan3(rs, { rho: 1, hx: 1.09, g: 1.25 }).ok, false);
+console.log("ok rebalanceo + apalancamiento", Object.fromEntries(Object.entries(rp).map(([k, v]) => [k, typeof v === "number" ? +v.toFixed(3) : v])));
