@@ -495,6 +495,19 @@ export class NeutralLp3 {
     finally { this.busy = false; await this.save().catch(() => {}); }
   }
 
+  /** Motivo legible de una reversión: error del contrato propio, de Arcadia conocido, cadena de texto o los datos crudos. */
+  errWhy(e) {
+    const d = e?.info?.error?.data ?? e?.data ?? e?.error?.data, msg = (e?.info?.error?.message || e?.shortMessage || e?.message || String(e)).slice(0, 80);
+    let dec = "";
+    if (typeof d === "string" && d.length >= 10) {
+      try { const pe = M.parseError(d); dec = pe ? `${pe.name}(${pe.args.map(String).join(", ")})` : ""; } catch { /* */ }
+      if (!dec && d.startsWith("0x08c379a0")) { try { dec = `"${ethers.AbiCoder.defaultAbiCoder().decode(["string"], "0x" + d.slice(10))[0]}"`; } catch { /* */ } }
+      if (!dec && KNOWN_ERR[d.slice(0, 10)]) dec = KNOWN_ERR[d.slice(0, 10)];
+      if (!dec) dec = `datos ${d.slice(0, 74)}`;
+    }
+    return `${msg}${dec ? ` · ${dec}` : ""}`;
+  }
+
   planFor(r, usd) {
     return withdrawPlan3({ aU: r.aU, aBusd: Number(r.aB) / 1e8 * r.btc, dWusd: Number(r.dW) / 1e18 * r.pr.eth, a0usd: r.am.a0 / 1e18 * r.pr.eth, equity: r.equity }, usd);
   }
@@ -506,7 +519,14 @@ export class NeutralLp3 {
     const liq = BigInt(Math.floor(Number(r.pos.liquidity) * plan.frac));
     const tx = this.mgr("rebuild", [this.args({ removeLiquidity: liq, repayFirst: true, withdrawBtc: BigInt(Math.floor(Number(r.aB) * plan.frac)) }), r.debt * 1003n / 1000n + 10n]);
     try { await this.sim(tx); await this.note(`ensayo del retiro de $${usd}: SIMULA BIEN (reduce ${(plan.frac * 100).toFixed(1)} % de todo y saca $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}) · no se envió nada`); return true; }
-    catch (e) { await this.note(`ensayo del retiro de $${usd}: NO SIMULA · ${(e.shortMessage || e.message || String(e)).slice(0, 160)} · no se envió nada`); return false; }
+    catch (e) {
+      // por partes, para ubicar el paso que falla (solo eth_call)
+      const base = r.debt * 1003n / 1000n + 10n, aB = BigInt(Math.floor(Number(r.aB) * plan.frac)), parts = [];
+      for (const [name, a, fl] of [["solo quitar liquidez", { removeLiquidity: liq, repayFirst: true }, base], ["solo cbBTC de XLend", { repayFirst: true, withdrawBtc: aB }, base], ["re-armar sin cambios", {}, base], ["completo con el doble de flash", { removeLiquidity: liq, repayFirst: true, withdrawBtc: aB }, base * 2n], ["la mitad", { removeLiquidity: liq / 2n, repayFirst: true, withdrawBtc: aB / 2n }, base]]) {
+        try { await this.sim(this.mgr("rebuild", [this.args(a), fl])); parts.push(`${name}: simula`); } catch (e2) { parts.push(`${name}: NO (${this.errWhy(e2)})`); }
+      }
+      await this.note(`ensayo del retiro de $${usd}: NO SIMULA · ${this.errWhy(e)} · por partes → ${parts.join(" | ")} · no se envió nada`); return false;
+    }
   }
 
   /** Retiro de `usd` USDC a la wallet para el depósito del día de otra posición (NLP_ADD_FROM=arcadia; lo llama lp-neutral2).
