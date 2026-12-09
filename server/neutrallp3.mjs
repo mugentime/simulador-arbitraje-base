@@ -53,6 +53,21 @@ const env = (k, d) => process.env[`NLP3_${k}`] ?? d;
 
 /** Errores de contratos ajenos que no están en el ABI propio. 0xa9146eeb: la alberca de Arcadia ya no acepta la versión de la cuenta. */
 const KNOWN_ERR = { "0xa9146eeb": "InvalidVersion() (la alberca de Arcadia ya no le presta a esta versión de cuenta)" };
+/** Texto de un revert: decodifica los errores conocidos (propios y ajenos) en vez de "unknown custom error". */
+const ERR_IFACE = new ethers.Interface([
+  "error AccountUnhealthy()", "error NonZeroOpenPosition()", "error OpenPositionNonZero()", "error ExposureNotInLimits()", "error InvalidAmount()", "error ZeroAmount()", "error CoolDownPeriodNotPassed()", "error AccountInAuction()",
+  "error HealthFactorLowerThanLiquidationThreshold()", "error NotEnoughAvailableUserBalance()", "error LtvValidationFailed()", "error CollateralCannotCoverNewBorrow()",
+]);
+function errText(e) {
+  const data = e?.data ?? e?.info?.error?.data ?? e?.error?.data;
+  if (typeof data === "string" && data.length >= 10) {
+    const sel = data.slice(0, 10);
+    if (KNOWN_ERR[sel]) return KNOWN_ERR[sel];
+    for (const itf of [M, ERR_IFACE]) { try { const d = itf.parseError(data); if (d) return `${d.name}(${d.args.map(String).join(", ")})`; } catch {} }
+    return `${(e.shortMessage || e.message || "").slice(0, 100)} · datos ${data.slice(0, 74)}`;
+  }
+  return (e?.shortMessage || e?.message || String(e)).slice(0, 160);
+}
 
 // ---------------------------------------------------------------- funciones puras (test-local/test_neutrallp3.mjs)
 /** Tamaño de la apertura o de un depósito de C USD. w0 = parte del LP en WETH; k = deuda Arcadia / LP; hx = salud de XLend buscada. */
@@ -89,17 +104,29 @@ export function neutralSwap({ x0, dW, px }, slipBps = 80) {
   return { sellToken0: false, amountIn: BigInt(Math.floor(amountIn)), minOut: BigInt(Math.floor(amountIn / px * k)) };
 }
 
+/** cbBTC a sacar de XLend al desapalancar en `frac` para que la deuda de Arcadia baje en esa misma fracción: lo que sale del
+ *  LP (frac × cbBTC del LP) más esto repaga frac × deuda. Así la salud de Arcadia no cambia aunque el LP traiga poco cbBTC
+ *  (2026-12-09: con el LP cargado a WETH, sacar solo frac × cbBTC de XLend dejaba la deuda de Arcadia arriba de su colateral y el
+ *  ensayo del retiro no simulaba). El neto de BTC no cambia: baja el mismo cbBTC del colateral que de la deuda. Mismas unidades
+ *  que entran (sat o USD). null si el cbBTC de XLend no alcanza. */
+export function btcToWithdraw(frac, { debt, a1, aB }) {
+  const want = Math.max(0, frac * (debt - a1));
+  return want <= aB ? want : null;
+}
+
 /** Retiro de `usd` USDC de la arcadia (Jose 2026-12-09: "Comienza a tomar los fondos de las otras dos estrategias", primero la
- *  arcadia): reduce todo en la misma fracción (LP, deuda WETH de XLend, cbBTC de XLend y deuda de Arcadia, sin cambiar el neto)
- *  y saca esa fracción del colateral USDC de XLend. frac = X / USDC de XLend, así la salud de XLend queda como estaba (o mejor
- *  si el LP tiene más WETH que la deuda). Montos en USD. fatal: la arcadia ya no tiene capital para ese retiro. */
-export function withdrawPlan3({ aU, aBusd, dWusd, a0usd, equity }, usd, { ltU = NLP3.LT_USDC, ltB = NLP3.LT_BTC, minLeft = 25 } = {}) {
+ *  arcadia): reduce todo en la misma fracción (LP, deuda WETH de XLend y deuda de Arcadia, sin cambiar el neto; el cbBTC de XLend
+ *  baja lo que haga falta para que la deuda de Arcadia baje en la fracción, ver btcToWithdraw) y saca esa fracción del colateral
+ *  USDC de XLend. frac = X / USDC de XLend. Montos en USD. fatal: la arcadia ya no tiene capital para ese retiro. */
+export function withdrawPlan3({ aU, aBusd, dWusd, a0usd, a1usd = 0, debtUsd = aBusd + a1usd, equity }, usd, { ltU = NLP3.LT_USDC, ltB = NLP3.LT_BTC, minLeft = 25 } = {}) {
   const X = +(usd + 0.05).toFixed(2);
   if (equity - X < minLeft) return { ok: false, fatal: true, why: `la arcadia vale $${equity.toFixed(2)}: tras sacar $${X.toFixed(2)} quedaría menos de $${minLeft}` };
   if (!(aU > X * 1.05)) return { ok: false, fatal: true, why: `USDC en XLend $${aU.toFixed(2)}: no alcanza para sacar $${X.toFixed(2)}` };
   const frac = Math.min(0.95, X / aU);
-  const debt = dWusd - Math.min(dWusd, frac * a0usd), coll = (aU - X) * ltU + aBusd * (1 - frac) * ltB;
-  return { ok: true, X, frac, hx: debt > 0 ? coll / debt : Infinity };
+  const wBusd = btcToWithdraw(frac, { debt: debtUsd, a1: a1usd, aB: aBusd });
+  if (wBusd == null) return { ok: false, why: `el cbBTC de XLend ($${aBusd.toFixed(2)}) no alcanza para bajar la deuda de Arcadia en ${(frac * 100).toFixed(1)} %` };
+  const debt = dWusd - Math.min(dWusd, frac * a0usd), coll = (aU - X) * ltU + (aBusd - wBusd) * ltB;
+  return { ok: true, X, frac, wBusd, hx: debt > 0 ? coll / debt : Infinity };
 }
 
 export class NeutralLp3 {
@@ -496,17 +523,19 @@ export class NeutralLp3 {
   }
 
   planFor(r, usd) {
-    return withdrawPlan3({ aU: r.aU, aBusd: Number(r.aB) / 1e8 * r.btc, dWusd: Number(r.dW) / 1e18 * r.pr.eth, a0usd: r.am.a0 / 1e18 * r.pr.eth, equity: r.equity }, usd);
+    return withdrawPlan3({ aU: r.aU, aBusd: Number(r.aB) / 1e8 * r.btc, dWusd: Number(r.dW) / 1e18 * r.pr.eth, a0usd: r.am.a0 / 1e18 * r.pr.eth, a1usd: r.am.a1 / 1e8 * r.btc, debtUsd: Number(r.debt) / 1e8 * r.btc, equity: r.equity }, usd);
   }
 
   /** Ensayo (eth_call, no envía nada) del primer paso del retiro de `usd`: el desapalancamiento en la fracción del plan. */
   async rehearseWithdraw(r, usd) {
     const plan = this.planFor(r, usd);
     if (!plan.ok) { await this.note(`ensayo del retiro de $${usd}: no aplica · ${plan.why} · no se envió nada`); return false; }
-    const liq = BigInt(Math.floor(Number(r.pos.liquidity) * plan.frac));
-    const tx = this.mgr("rebuild", [this.args({ removeLiquidity: liq, repayFirst: true, withdrawBtc: BigInt(Math.floor(Number(r.aB) * plan.frac)) }), r.debt * 1003n / 1000n + 10n]);
-    try { await this.sim(tx); await this.note(`ensayo del retiro de $${usd}: SIMULA BIEN (reduce ${(plan.frac * 100).toFixed(1)} % de todo y saca $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}) · no se envió nada`); return true; }
-    catch (e) { await this.note(`ensayo del retiro de $${usd}: NO SIMULA · ${(e.shortMessage || e.message || String(e)).slice(0, 160)} · no se envió nada`); return false; }
+    const tries = this.deleverageTxs(r, plan.frac);
+    for (const { k, tx } of tries) {
+      try { await this.sim(tx); await this.note(`ensayo del retiro de $${usd}: SIMULA BIEN (reduce ${(plan.frac * 100).toFixed(1)} % de todo${k !== 1 ? ` · cbBTC de XLend ×${k}` : ""}, saca $${plan.wBusd.toFixed(2)} de cbBTC y $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}) · no se envió nada`); return true; }
+      catch (e) { if (k === tries[tries.length - 1].k) { await this.note(`ensayo del retiro de $${usd}: NO SIMULA · ${errText(e)} · no se envió nada`); return false; } }
+    }
+    return false;
   }
 
   /** Retiro de `usd` USDC a la wallet para el depósito del día de otra posición (NLP_ADD_FROM=arcadia; lo llama lp-neutral2).
@@ -528,7 +557,7 @@ export class NeutralLp3 {
         if (!plan.ok) return plan;
         if (plan.hx < cfg.xlendFloor) return { ok: false, why: `salud de XLend esperada ${plan.hx.toFixed(3)}, bajo su piso ${cfg.xlendFloor}` };
         p = { usd, X: plan.X, frac: plan.frac, t: Date.now(), equityBefore: r.equity, lpBefore: r.lp };
-        const ok = await this.deleverage(r, plan.frac, `retiro de $${plan.X.toFixed(2)} (${why})`);
+        const ok = await this.deleverage(r, plan.frac, `retiro de $${plan.X.toFixed(2)} (${why})`, { forWithdraw: true });
         if (!ok) return { ok: false, why: "el desapalancamiento del retiro no simuló" };
         this.s.deleverages = Math.max(0, this.s.deleverages - 1); // no fue por salud: no cuenta como desapalancamiento
         w.pending = p; await this.save();
@@ -550,14 +579,28 @@ export class NeutralLp3 {
   }
 
   /** Reduce todo en proporción `frac`: retira esa parte de la liquidez (el WETH repaga XLend) y del cbBTC de XLend (repaga Arcadia). */
-  async deleverage(r, frac, why) {
-    const liq = BigInt(Math.floor(Number(r.pos.liquidity) * frac));
-    for (const k of [1, 0.8, 0.5]) {
-      const tx = this.mgr("rebuild", [this.args({ removeLiquidity: liq, repayFirst: true, withdrawBtc: BigInt(Math.floor(Number(r.aB) * frac * k)) }), r.debt * 1003n / 1000n + 10n]);
-      try { await this.sim(tx); } catch { continue; }
+  async deleverage(r, frac, why, { forWithdraw = false } = {}) {
+    let last = null;
+    for (const { tx } of this.deleverageTxs(r, frac, forWithdraw)) {
+      try { await this.sim(tx); } catch (e) { last = e; continue; }
       await this.send(`${why}: desapalanca ${(frac * 100).toFixed(0)} % con flashloan`, tx); this.s.deleverages++; return true;
     }
-    await this.note(`${why}: el desapalancamiento no simuló`); return false;
+    await this.note(`${why}: el desapalancamiento no simuló${last ? ` · ${errText(last)}` : ""}`); return false;
+  }
+
+  /** Transacciones del desapalancamiento en `frac`, de la preferida a la de respaldo. Retiro (forWithdraw): el cbBTC que sale de
+   *  XLend hace que la deuda de Arcadia baje en la misma fracción (btcToWithdraw), con respaldo de un poco más (×1.02, ×1.05; lo que
+   *  sobra vuelve a XLend dentro del rebuild) y al final el reparto anterior. Por salud (sin forWithdraw): como siempre, frac × cbBTC
+   *  de XLend ×1, ×0.8, ×0.5. */
+  deleverageTxs(r, frac, forWithdraw = true) {
+    const liq = BigInt(Math.floor(Number(r.pos.liquidity) * frac)), flash = r.debt * 1003n / 1000n + 10n, aB = Number(r.aB);
+    const out = [];
+    if (forWithdraw) {
+      const base = btcToWithdraw(frac, { debt: Number(r.debt), a1: r.am.a1, aB });
+      if (base != null) for (const k of [1, 1.02, 1.05]) out.push({ k, wB: Math.min(aB, base * k) });
+      out.push({ k: "anterior", wB: aB * frac });
+    } else for (const k of [1, 0.8, 0.5]) out.push({ k, wB: aB * frac * k });
+    return out.map(({ k, wB }) => ({ k, tx: this.mgr("rebuild", [this.args({ removeLiquidity: liq, repayFirst: true, withdrawBtc: BigInt(Math.floor(wB)) }), flash]) }));
   }
 
   /** Cierra todo: compra el cbBTC que falte con USDC de XLend, repaga Arcadia con el cbBTC del LP y de XLend, el WETH repaga XLend,
