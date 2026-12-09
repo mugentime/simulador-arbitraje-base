@@ -102,8 +102,8 @@ export class LiveFund {
     return null;
   }
 
-  /** Lo más que la arcadia puede dar ahora (≤ usd), según su plan de retiro (dejarla ≥ $25 y que su cbBTC de XLend alcance para
-   *  bajar la deuda de Arcadia en la fracción), con 3 % de margen por el movimiento del precio. */
+  /** Lo más que la arcadia puede dar ahora (≤ usd), según su plan de retiro (dejarla ≥ $25; si su cbBTC de XLend no alcanza,
+   *  compra el que falte con USDC de XLend: withdrawPlan3Trim), con 3 % de margen por el movimiento del precio. */
   async arcadiaMax(usd) {
     const a = this.src("arcadia");
     if (!a?.read || !a?.planFor) return 0;
@@ -138,13 +138,10 @@ export class LiveFund {
     const s = this.src(name);
     if (!s?.withdrawToWallet) return `la ${name} no está activa`;
     if (name === "espejo") { const h = await s.rehearseWithdraw(usd); return h.ok ? `SIMULA BIEN · ${h.text}` : `NO · ${h.why}`; }
-    const r = await s.read(), plan = s.planFor(r, usd);
-    if (!plan.ok) return `NO · ${plan.why}`;
+    const r = await s.read();
     if (!r.inRange) return "NO · fuera de rango";
-    for (const { k, tx } of s.deleverageTxs(r, plan.frac, true)) {
-      try { await s.sim(tx); return `SIMULA BIEN · reduce ${(plan.frac * 100).toFixed(1)} % de todo (cbBTC ×${k}), saca $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}; capital $${r.equity.toFixed(2)} → ~$${(r.equity - plan.X).toFixed(2)}`; } catch {}
-    }
-    return "NO · el desapalancamiento no simula";
+    const h = await s.rehearsePlan(r, usd);
+    return h.ok ? `SIMULA BIEN · ${h.text}` : `NO · ${h.why}`;
   }
   async quote(usd, dest) {
     const amt = ethers.parseUnits((Math.floor(usd * 100) / 100).toFixed(2), 6);

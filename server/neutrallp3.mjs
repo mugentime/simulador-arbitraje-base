@@ -129,6 +129,29 @@ export function withdrawPlan3({ aU, aBusd, dWusd, a0usd, a1usd = 0, debtUsd = aB
   return { ok: true, X, frac, wBusd, hx: debt > 0 ? coll / debt : Infinity };
 }
 
+/** Retiro con compra de cbBTC (Jose 2026-12-09: "podrías haber usado un flashloan… agrégalo"). Si el cbBTC de XLend no alcanza
+ *  para bajar la deuda de Arcadia en la fracción del retiro, primero trimDebt compra cbBTC con USDC de XLend (USDC → WETH → cbBTC) y
+ *  repaga S dólares de esa deuda; con la deuda más baja el retiro normal (withdrawPlan3) ya cabe. Busca el S más chico que lo
+ *  permite (+5 % de margen). Paga USDC = S × k (k = 1 + slip + comisiones de los dos swaps). Montos en USD.
+ *  Ojo: la compra deja la posición S dólares menos corta en BTC (el neto BTC sube S). { ok, trimUsd, usdcIn, plan } | { ok: false }. */
+export function withdrawPlan3Trim(st, usd, { k = 1.012, minLeft = 25, ...o } = {}) {
+  const base = withdrawPlan3(st, usd, { minLeft, ...o });
+  if (base.ok || base.fatal) return base.ok ? { ...base, trimUsd: 0, usdcIn: 0 } : base;
+  const after = (S) => ({ ...st, aU: st.aU - S * k, debtUsd: st.debtUsd - S, equity: st.equity - S * (k - 1) });
+  const fits = (S) => S <= st.debtUsd - (st.a1usd ?? 0) && withdrawPlan3(after(S), usd, { minLeft, ...o }).ok;
+  let hi = Math.max(0, st.debtUsd - (st.a1usd ?? 0));
+  if (!fits(hi)) {
+    // probar en una rejilla (la condición no siempre es monótona en S)
+    let found = null; for (let i = 1; i <= 60 && found == null; i++) if (fits(hi * i / 60)) found = hi * i / 60;
+    if (found == null) return { ok: false, fatal: true, why: `ni comprando cbBTC con USDC alcanza la arcadia para sacar $${usd}` };
+    hi = found;
+  }
+  let lo = 0; for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (fits(m)) hi = m; else lo = m; }
+  let S = hi * 1.05; if (!fits(S)) S = hi;
+  const plan = withdrawPlan3(after(S), usd, { minLeft, ...o });
+  return { ...plan, trimUsd: +S.toFixed(2), usdcIn: +(S * k).toFixed(2), swapCostUsd: +(S * (k - 1)).toFixed(2) };
+}
+
 export class NeutralLp3 {
   constructor({ executor, provider, store, diag, peer }) {
     this.x = executor; this._p = provider; this.store = store; this.diag = diag; this.peer = peer ?? null;
@@ -522,25 +545,40 @@ export class NeutralLp3 {
     finally { this.busy = false; await this.save().catch(() => {}); }
   }
 
-  planFor(r, usd) {
-    return withdrawPlan3({ aU: r.aU, aBusd: Number(r.aB) / 1e8 * r.btc, dWusd: Number(r.dW) / 1e18 * r.pr.eth, a0usd: r.am.a0 / 1e18 * r.pr.eth, a1usd: r.am.a1 / 1e8 * r.btc, debtUsd: Number(r.debt) / 1e8 * r.btc, equity: r.equity }, usd);
+  planState(r) { return { aU: r.aU, aBusd: Number(r.aB) / 1e8 * r.btc, dWusd: Number(r.dW) / 1e18 * r.pr.eth, a0usd: r.am.a0 / 1e18 * r.pr.eth, a1usd: r.am.a1 / 1e8 * r.btc, debtUsd: Number(r.debt) / 1e8 * r.btc, equity: r.equity }; }
+  /** Plan del retiro; si el cbBTC de XLend no alcanza, con compra previa de cbBTC (trimUsd > 0, withdrawPlan3Trim). */
+  planFor(r, usd) { return withdrawPlan3Trim(this.planState(r), usd); }
+  /** trimDebt de la compra de cbBTC del plan: USDC de XLend → WETH → cbBTC → repaga Arcadia; mínimo de cbBTC con el deslizamiento. */
+  trimTx(r, plan) {
+    const usdcIn = BigInt(Math.ceil(plan.usdcIn * 1e6)), minOut = BigInt(Math.floor(plan.usdcIn * (1 - this.cfg.slipBps / 1e4) / r.btc * 1e8));
+    return this.mgr("trimDebt", [NLP.CBBTC, usdcIn, minOut]);
   }
-
-  /** Ensayo (eth_call, no envía nada) del primer paso del retiro de `usd`: el desapalancamiento en la fracción del plan. */
-  async rehearseWithdraw(r, usd) {
+  /** Texto del ensayo (eth_call, no envía nada) del primer paso del retiro de `usd`. { ok, text } | { ok: false, why }. */
+  async rehearsePlan(r, usd) {
     const plan = this.planFor(r, usd);
-    if (!plan.ok) { await this.note(`ensayo del retiro de $${usd}: no aplica · ${plan.why} · no se envió nada`); return false; }
-    const tries = this.deleverageTxs(r, plan.frac);
-    for (const { k, tx } of tries) {
-      try { await this.sim(tx); await this.note(`ensayo del retiro de $${usd}: SIMULA BIEN (reduce ${(plan.frac * 100).toFixed(1)} % de todo${k !== 1 ? ` · cbBTC de XLend ×${k}` : ""}, saca $${plan.wBusd.toFixed(2)} de cbBTC y $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}) · no se envió nada`); return true; }
-      catch (e) { if (k === tries[tries.length - 1].k) { await this.note(`ensayo del retiro de $${usd}: NO SIMULA · ${errText(e)} · no se envió nada`); return false; } }
+    if (!plan.ok) return { ok: false, why: plan.why };
+    if (plan.trimUsd > 0) {
+      try { await this.sim(this.trimTx(r, plan)); } catch (e) { return { ok: false, why: `la compra de cbBTC no simula · ${errText(e)}` }; }
+      return { ok: true, text: `primero compra ~$${plan.trimUsd.toFixed(2)} de cbBTC con $${plan.usdcIn.toFixed(2)} de USDC de XLend y repaga Arcadia (trimDebt SIMULA BIEN; costo ~$${plan.swapCostUsd.toFixed(2)}; el neto BTC sube ~$${plan.trimUsd.toFixed(2)}), luego reduce ${(plan.frac * 100).toFixed(1)} % de todo y saca $${plan.X.toFixed(2)} de USDC de XLend (ese desapalancamiento se simula después de la compra); salud XLend esperada ${plan.hx.toFixed(3)}; capital $${r.equity.toFixed(2)}` };
     }
-    return false;
+    for (const { k, tx } of this.deleverageTxs(r, plan.frac)) {
+      try { await this.sim(tx); return { ok: true, text: `reduce ${(plan.frac * 100).toFixed(1)} % de todo${k !== 1 ? ` · cbBTC de XLend ×${k}` : ""}, saca $${plan.wBusd.toFixed(2)} de cbBTC y $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}; capital $${r.equity.toFixed(2)}` }; } catch {}
+    }
+    return { ok: false, why: "el desapalancamiento no simula" };
   }
 
-  /** Retiro de `usd` USDC a la wallet para el depósito del día de otra posición (NLP_ADD_FROM=arcadia; lo llama lp-neutral2).
-   *  Paso 1: desapalanca la fracción del plan (el WETH repaga XLend, el cbBTC repaga Arcadia). Paso 2: saca el USDC de XLend y lo
-   *  manda a la wallet. Si el paso 2 falla, la siguiente llamada sigue desde ahí (no desapalanca dos veces). Lo depositado baja
+  /** Ensayo (eth_call, no envía nada) del primer paso del retiro de `usd`, en el log. */
+  async rehearseWithdraw(r, usd) {
+    const h = await this.rehearsePlan(r, usd);
+    await this.note(`ensayo del retiro de $${usd}: ${h.ok ? `SIMULA BIEN (${h.text})` : `NO SIMULA · ${h.why}`} · no se envió nada`);
+    return h.ok;
+  }
+
+  /** Retiro de `usd` USDC a la wallet (depósito del día de otra posición con NLP_ADD_FROM=arcadia, o fondeo de los live).
+   *  Paso 0 (solo si el cbBTC de XLend no alcanza): trimDebt compra cbBTC con USDC de XLend y repaga Arcadia; con la deuda más
+   *  baja se vuelve a leer y a planear. Paso 1: desapalanca la fracción del plan (el WETH repaga XLend, el cbBTC repaga Arcadia).
+   *  Paso 2: saca el USDC de XLend y lo manda a la wallet. Si el paso 2 falla, la siguiente llamada sigue desde ahí; si el envío del
+   *  paso 1 no confirma, decide por la deuda de Arcadia si entró (nunca desapalanca dos veces a ciegas). Lo depositado baja
    *  exactamente lo que llegó a la wallet, así el resultado no cambia por el retiro. { ok, usd } | { ok: false, why, fatal? }. */
   async withdrawToWallet(usd, why = "retiro") {
     if (!this.live || !this.s?.tokenId || !this.s?.manager) return { ok: false, fatal: true, why: "la arcadia no tiene posición abierta" };
@@ -549,18 +587,34 @@ export class NeutralLp3 {
     try {
       const cfg = this.cfg, m = this.s.manager, w = (this.s.wd ??= { n: 0, usd: 0, pending: null });
       let p = w.pending;
-      if (!p) {
+      if (p?.unconfirmed) {
         const r = await this.read();
-        if (!r.inRange) return { ok: false, why: "la arcadia está fuera de rango" };
-        if (r.h.arc < cfg.arcTrigger || r.h.xlend < cfg.xlendTrigger) return { ok: false, why: `las saludes de la arcadia están bajo su disparador (Arcadia ${r.h.arc.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})` };
-        const plan = this.planFor(r, usd);
+        if (Number(r.debt) < p.debtBefore * (1 - p.frac / 2)) { p.unconfirmed = false; await this.save(); await this.note(`retiro: el desapalancamiento sí entró (deuda Arcadia ${(p.debtBefore / 1e8).toFixed(8)} → ${(Number(r.debt) / 1e8).toFixed(8)} cbBTC) · sigue el paso 2`); }
+        else { w.pending = null; await this.save(); return { ok: false, why: "el desapalancamiento del retiro no entró · se reintenta desde el principio" }; }
+      }
+      if (!p) {
+        const check = (r) => !r.inRange ? "la arcadia está fuera de rango" : r.h.arc < cfg.arcTrigger || r.h.xlend < cfg.xlendTrigger ? `las saludes de la arcadia están bajo su disparador (Arcadia ${r.h.arc.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})` : null;
+        let r = await this.read(), bad = check(r);
+        if (bad) return { ok: false, why: bad };
+        let plan = this.planFor(r, usd);
         if (!plan.ok) return plan;
         if (plan.hx < cfg.xlendFloor) return { ok: false, why: `salud de XLend esperada ${plan.hx.toFixed(3)}, bajo su piso ${cfg.xlendFloor}` };
-        p = { usd, X: plan.X, frac: plan.frac, t: Date.now(), equityBefore: r.equity, lpBefore: r.lp };
+        if (plan.trimUsd > 0) {
+          // paso 0: el cbBTC de XLend no alcanza → compra el que falta con USDC de XLend y repaga Arcadia
+          await this.note(`retiro de $${plan.X.toFixed(2)} (${why}): el cbBTC de XLend no alcanza · compra ~$${plan.trimUsd.toFixed(2)} de cbBTC con $${plan.usdcIn.toFixed(2)} de USDC de XLend y repaga Arcadia (costo ~$${plan.swapCostUsd.toFixed(2)}; el neto BTC sube ~$${plan.trimUsd.toFixed(2)})`);
+          await this.send(`retiro de $${plan.X.toFixed(2)}: compra cbBTC y repaga Arcadia (trimDebt)`, this.trimTx(r, plan));
+          r = await this.read(); bad = check(r);
+          if (bad) return { ok: false, why: `tras la compra de cbBTC: ${bad}` };
+          plan = this.planFor(r, usd);
+          if (!plan.ok || plan.trimUsd > 0) return { ok: false, why: `tras la compra de cbBTC el retiro todavía no cabe${plan.why ? ` · ${plan.why}` : ""} · se reintenta` };
+          if (plan.hx < cfg.xlendFloor) return { ok: false, why: `tras la compra de cbBTC: salud de XLend esperada ${plan.hx.toFixed(3)}, bajo su piso ${cfg.xlendFloor}` };
+        }
+        p = w.pending = { usd, X: plan.X, frac: plan.frac, t: Date.now(), equityBefore: r.equity, lpBefore: r.lp, debtBefore: Number(r.debt), unconfirmed: true };
+        await this.save();
         const ok = await this.deleverage(r, plan.frac, `retiro de $${plan.X.toFixed(2)} (${why})`, { forWithdraw: true });
-        if (!ok) return { ok: false, why: "el desapalancamiento del retiro no simuló" };
+        if (!ok) { w.pending = null; await this.save(); return { ok: false, why: "el desapalancamiento del retiro no simuló" }; }
         this.s.deleverages = Math.max(0, this.s.deleverages - 1); // no fue por salud: no cuenta como desapalancamiento
-        w.pending = p; await this.save();
+        p.unconfirmed = false; await this.save();
       }
       const usdc = this.c(NLP.USDC), amt = BigInt(Math.round(p.X * 1e6));
       const before = await usdc.balanceOf(this.me), inMgr = await usdc.balanceOf(m);

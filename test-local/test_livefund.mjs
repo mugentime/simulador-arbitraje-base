@@ -33,3 +33,21 @@ assert.ok(p.flash * 1.002 + p.X <= st.xColl * p.frac + 1e-9);
 assert.equal(withdrawPlan2({ ...st, equity: 120 }, 50).ok, false);
 assert.equal(withdrawPlan2({ ...st, xColl: 1400 }, 50).ok, false);
 console.log("ok test_livefund", { frac: +p.frac.toFixed(4), hx: +p.hx.toFixed(4), hxBefore: +p.hxBefore.toFixed(4) });
+
+// arcadia con compra de cbBTC (9 dic 16:25 UTC, antes del retiro: no podía dar $120 porque su cbBTC de XLend no alcanzaba)
+import { withdrawPlan3, withdrawPlan3Trim } from "../server/neutrallp3.mjs";
+const arc = { aU: 150.06, aBusd: 70.18, dWusd: 143.52, a0usd: 194.55, a1usd: 97.17, debtUsd: 223.02, equity: 145.86 };
+// $120 no cabe ni comprando cbBTC: el USDC de XLend ($150) paga el retiro y también la compra
+assert.equal(withdrawPlan3(arc, 120).ok, false); assert.equal(withdrawPlan3Trim(arc, 120).ok, false);
+// $90: sin compra no cabe (el cbBTC de XLend no alcanza); con compra sí
+assert.equal(withdrawPlan3(arc, 90).ok, false);
+const t = withdrawPlan3Trim(arc, 90);
+assert.ok(t.ok, JSON.stringify(t)); assert.ok(t.trimUsd > 0 && t.usdcIn > t.trimUsd, JSON.stringify(t));
+// con la compra hecha, el retiro normal cabe y deja ≥ $25
+const after = { ...arc, aU: arc.aU - t.usdcIn, debtUsd: arc.debtUsd - t.trimUsd, equity: arc.equity - t.swapCostUsd };
+assert.ok(withdrawPlan3(after, 90).ok); assert.ok(after.equity - 90.05 >= 25);
+assert.ok(t.hx > 1.06, `salud XLend ${t.hx}`);
+// si ya alcanza, no compra nada
+assert.equal(withdrawPlan3Trim(arc, 50).trimUsd, 0);
+const max = (fn) => { let lo = 0, hi = 121; for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (fn(arc, m).ok) lo = m; else hi = m; } return lo; };
+console.log("ok arcadia con compra de cbBTC", { maxSin: +max(withdrawPlan3).toFixed(2), maxCon: +max(withdrawPlan3Trim).toFixed(2), trimUsd: t.trimUsd, usdcIn: t.usdcIn, costo: t.swapCostUsd, frac: +t.frac.toFixed(3), hx: +t.hx.toFixed(3) });
