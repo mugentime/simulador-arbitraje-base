@@ -35,6 +35,7 @@ export function parseFundLives(str) {
   return out;
 }
 /** Reparto de un retiro de la arcadia: lo que alcanza sin dejarla bajo $25 y el resto de la espejo (pura). */
+/** (prueba) Reparto simple por capital. */
 export function splitArcadia(usd, arcEquity, minLeft = ARC_MIN_LEFT) {
   const can = Math.max(0, Math.floor((arcEquity - minLeft - 0.6) * 100) / 100);
   if (can >= usd) return [{ src: "arcadia", usd }];
@@ -101,13 +102,24 @@ export class LiveFund {
     return null;
   }
 
-  /** Reparto del retiro: arcadia primero; si no alcanza, lo que falte sale de la espejo. */
+  /** Lo más que la arcadia puede dar ahora (≤ usd), según su plan de retiro (dejarla ≥ $25 y que su cbBTC de XLend alcance para
+   *  bajar la deuda de Arcadia en la fracción), con 3 % de margen por el movimiento del precio. */
+  async arcadiaMax(usd) {
+    const a = this.src("arcadia");
+    if (!a?.read || !a?.planFor) return 0;
+    const r = await a.read();
+    if (a.planFor(r, usd).ok) return usd;
+    let lo = 0, hi = usd;
+    for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (a.planFor(r, m).ok) lo = m; else hi = m; }
+    return Math.floor(lo * 0.97 * 100) / 100;
+  }
+  /** Reparto del retiro: arcadia primero; lo que no alcance sale de la espejo (Jose 2026-12-09). */
   async planParts(e) {
     if (e.src !== "arcadia") return [{ src: e.src, usd: e.usd }];
-    const a = this.src("arcadia");
-    if (!a?.read) return [{ src: "espejo", usd: e.usd }];
-    const r = await a.read();
-    return splitArcadia(e.usd, r.equity);
+    const can = await this.arcadiaMax(e.usd);
+    if (can >= e.usd) return [{ src: "arcadia", usd: e.usd }];
+    if (can < 5) return [{ src: "espejo", usd: e.usd }];
+    return [{ src: "arcadia", usd: can }, { src: "espejo", usd: +(e.usd - can).toFixed(2) }];
   }
 
   // ---------------------------------------------------------------- ensayo (no envía nada)
@@ -178,9 +190,15 @@ export class LiveFund {
         if (!res.ok) {
           // recibo perdido: no se sabe si la tx entró; nunca se repite a ciegas
           if (/sin recibo/.test(res.why)) { r.step = "parado"; await this.note(`${e.tag}: retiro de la ${p.src} SIN RECIBO · ${res.why} · se detiene para revisar a mano (no se repite)`); return; }
-          if (res.fatal && p.src === "arcadia" && !r.parts.some((x) => x.src === "espejo")) {
-            r.parts = r.parts.filter((x) => x !== p).concat([{ src: "espejo", usd: p.usd }]); await this.save();
-            await this.note(`${e.tag}: la arcadia no puede dar $${p.usd} (${res.why}) · sale de la espejo`); return;
+          if (p.src === "arcadia" && !/ocupada/.test(res.why) && ((p.fails = (p.fails ?? 0) + 1) >= 2 || res.fatal)) {
+            // la arcadia no da ese monto: da lo que pueda y lo que falte sale de la espejo
+            const can = res.fatal ? 0 : await this.arcadiaMax(p.usd * 0.9).catch(() => 0);
+            const rest = +(p.usd - (can >= 5 ? can : 0)).toFixed(2), esp = r.parts.find((x) => x.src === "espejo" && !x.done);
+            r.parts = r.parts.filter((x) => x !== p && x !== esp);
+            if (can >= 5) r.parts.push({ src: "arcadia", usd: can });
+            r.parts.push({ src: "espejo", usd: +((esp?.usd ?? 0) + rest).toFixed(2) });
+            await this.save();
+            await this.note(`${e.tag}: la arcadia no puede dar $${p.usd} (${res.why}) · nuevo reparto ${r.parts.filter((x) => !x.done).map((x) => `${x.src} $${x.usd}`).join(" + ")}`); return;
           }
           await this.note(`${e.tag}: retiro de $${p.usd} de la ${p.src} no se pudo · ${res.why}${res.fatal || r.tries >= 15 ? " · se detiene" : " · reintento en 2 min"}`);
           if (res.fatal || r.tries >= 15) r.step = "parado";
