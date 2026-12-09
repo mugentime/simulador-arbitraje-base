@@ -1,0 +1,11 @@
+// Wallet del live de TECHO LENTO (Jose 2026-12-09: "wallet derivada"): se calcula a partir de la llave del bot, así nadie
+// guarda otra llave y quien tenga PRIVATE_KEY la recupera. Su cuenta de Hyperliquid es aparte de la del bot (ahí vive el corto
+// de ETH de la beefy-op; Hyperliquid junta todo en una posición por moneda y no deja crear subcuentas con poco volumen).
+import { ethers } from "ethers";
+
+export function tlKey(pk = process.env.PRIVATE_KEY) {
+  if (!pk) throw new Error("falta PRIVATE_KEY");
+  const k = pk.trim().startsWith("0x") ? pk.trim() : `0x${pk.trim()}`;
+  return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes("techo-lento")]));
+}
+export const tlWallet = (pk) => new ethers.Wallet(tlKey(pk));

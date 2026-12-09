@@ -20,6 +20,7 @@ import { NeutralLp2 } from "./neutrallp2.mjs";
 import { NeutralLp3 } from "./neutrallp3.mjs";
 import { SpcxLp, SpcxFund } from "./spcxlp.mjs";
 import { BeefyHedge } from "./beefyhedge.mjs";
+import { LiveFund } from "./livefund.mjs";
 import { beefyWallet, beefyWalletLine, walletBalances, walletBalancesLine } from "./beefywallet.mjs";
 import { beefyDashboard, beefyDashLine, carryDash } from "./beefydash.mjs";
 import { dcaCostReport } from "./dcacost.mjs";
@@ -273,6 +274,7 @@ async function loop() {
       await ensureNeutralLp3(exec, p).catch((e) => diag(`lp-neutral3: no arrancó · ${e.message}`));
       await ensureSpcx(exec, p).catch((e) => diag(`lp-spcx: no arrancó · ${e.message}`));
       await ensureBeefyHedge(exec, p).catch((e) => diag(`lp-beefy-op: no arrancó · ${e.message}`));
+      await ensureLiveFund(exec, p).catch((e) => diag(`fondeo-lives: no arrancó · ${e.message}`));
       if (process.env.STRATEGY && process.env.STRATEGY_RUN) {
         if (!strategy) { strategy = new Strategy({ executor: exec, provider: p, store, diag }); strategy.reserveStable = mirrorReserve; strategy.reserveDollars = spcxReserveUsdg; await strategy.init(); }
         else { strategy.x = exec; strategy.provider = p; }
@@ -347,7 +349,14 @@ let neutralLp2 = null;
 /** USDC de Base apartado para el próximo depósito de la espejo (crudo, 6 decimales): el DCA y las recargas no lo usan. */
 function mirrorReserveNlp2() { return CHAIN_CFG.key === "base" && neutralLp2 ? BigInt(Math.round(neutralLp2.reserveUsd() * 1e6)) : 0n; }
 /** USDC de Base apartado: depósito de la espejo + tramos pendientes del fondeo de lp-spcx. */
-function mirrorReserve() { return mirrorReserveNlp2() + mirrorReserveNlp3() + (CHAIN_CFG.key === "base" && spcxFund ? spcxFund.reserve() : 0n); }
+function mirrorReserve() { return mirrorReserveNlp2() + mirrorReserveNlp3() + (CHAIN_CFG.key === "base" && spcxFund ? spcxFund.reserve() : 0n) + (CHAIN_CFG.key === "base" && liveFund ? BigInt(Math.round(liveFund.reserveUsd() * 1e6)) : 0n); }
+// fondeo de los live de Hyperliquid (server/livefund.mjs, Jose 2026-12-09): FUND_LIVES="fuente:usd:cuenta@etiqueta,…"; FUND_LIVES_DRY=0 envía.
+let liveFund = null;
+async function ensureLiveFund(exec, p) {
+  if (CHAIN_CFG.key !== "base" || !process.env.FUND_LIVES || !exec?.wallet) return;
+  if (!liveFund) { liveFund = new LiveFund({ executor: exec, provider: p, store, diag, arcadia: () => neutralLp3, espejo: () => neutralLp2 }); await liveFund.init(); liveFund.start(); await diag(`fondeo-lives: activo${liveFund.dry ? " en ENSAYO (FUND_LIVES_DRY=1, no envía nada)" : " · ENVÍO REAL"} · ${liveFund.list.map((e) => `${e.src} $${e.usd} → ${e.dest} @${e.tag}`).join(" · ")}`); }
+  else { liveFund.x = exec; liveFund.provider = p; }
+}
 // lp-neutral3 (doc 43): espejo con el LP de colateral en Arcadia (presta cbBTC al 83.3 %) y la cobertura de ETH en XLend.
 let neutralLp3 = null;
 /** USDC de Base apartado para la apertura / depósito de lp-neutral3 (crudo, 6 decimales). */
@@ -430,6 +439,7 @@ async function dcaOnlyLoop(exec, p) {
       await ensureNeutralLp3(exec, p).catch((e) => diag(`lp-neutral3: no arrancó · ${e.message}`));
       await ensureSpcx(exec, p).catch((e) => diag(`lp-spcx: no arrancó · ${e.message}`));
       await ensureBeefyHedge(exec, p).catch((e) => diag(`lp-beefy-op: no arrancó · ${e.message}`));
+      await ensureLiveFund(exec, p).catch((e) => diag(`fondeo-lives: no arrancó · ${e.message}`));
   await diag(`servidor: modo solo DCA (sin arbitraje, flashloans, liquidaciones, harvests, mempool ni eventos) · estrategia ${strategy ? `${strategy.kind} ${process.env.STRATEGY_VAULT_ID ?? ""}` : "—"}${process.env.DCA_EXTRA ? ` + extra ${process.env.DCA_EXTRA}` : ""} · recargas ${topups.length} · puente ${bridger ? "sí" : "no"}`);
   const until = Date.now() + 3600_000, tick = Math.max(15, Number(process.env.DCA_TICK_S ?? 60)) * 1000;
   let n = 0, lastTickErr = null;

@@ -84,6 +84,22 @@ export function closeSwap({ x0, x1, d0, d1, px }, slipBps = 80) {
   return { sellToken0: false, amountIn: 0n, minOut: 0n };
 }
 
+/** Plan del retiro parcial de la espejo (Jose 2026-12-09: $50 de la espejo al live de bb7; doc 90). El contrato, al terminar el
+ *  flashloan de deleverage(), usa todo el USDC sobrante para repagar Revert, así que el retiro va en pasos: 1) desapalanca la fracción
+ *  frac sacando de XLend solo lo del flash (frac × deuda Revert × 1.002, modo xlendWeak); 2) xlendWithdraw(X) + sweep(X) a la wallet.
+ *  frac = X·1.01 / (colateral XLend − 1.002 × deuda Revert): el colateral queda en ≈ (1 − frac) × colateral y las deudas en
+ *  (1 − frac) ×, así ninguna salud baja (la de XLend queda igual o un poco más alta). Entradas en USD (xColl / xDebt al oráculo de XLend). */
+export function withdrawPlan2({ equity, rDebt, xColl, xDebt, lt = 0.85 }, usd, { minLeft = 100, maxFrac = 0.5 } = {}) {
+  const X = +(usd + 0.05).toFixed(2);
+  if (!(equity > 0) || equity - X < minLeft) return { ok: false, fatal: true, why: `la espejo vale $${(equity ?? 0).toFixed(2)}: tras sacar $${X.toFixed(2)} quedaría menos de $${minLeft}` };
+  const room = xColl - 1.002 * rDebt;
+  if (!(room > X)) return { ok: false, fatal: true, why: `XLend no tiene margen para sacar $${X.toFixed(2)} (colateral $${xColl.toFixed(2)}, deuda Revert $${rDebt.toFixed(2)})` };
+  const frac = (X * 1.01) / room;
+  if (frac > maxFrac) return { ok: false, fatal: true, why: `habría que desapalancar ${(frac * 100).toFixed(1)} % de la espejo (máximo ${(maxFrac * 100).toFixed(0)} %)` };
+  const flash = rDebt * frac, collAfter = xColl - flash * 1.002 - X, debtAfter = xDebt * (1 - frac);
+  return { ok: true, X, frac, flash, hx: debtAfter > 0 ? collAfter * lt / debtAfter : Infinity, hxBefore: xDebt > 0 ? xColl * lt / xDebt : Infinity };
+}
+
 /** Re-centrado del 2026-11-14 16:44 (hora de México), anterior al registro de comisiones cobradas. Valores exactos del recibo
  *  0xeb8f472c…fe698f90: Collect #6565243 = 0.046578023808680974 WETH + 242 sat; DecreaseLiquidity = 0.046482776686998241 WETH + 0.
  *  Comisiones = la diferencia: 0.000095247121682733 WETH + 0.00000242 cbBTC, a ETH $1,748 y BTC $63,580 ≈ $0.320. */
@@ -586,6 +602,75 @@ export class NeutralLp2 {
       await this.send(`${why}: desapalanca ${(frac * 100).toFixed(0)} % con flashloan`, tx); this.s.deleverages++; return true;
     }
     await this.note(`${why}: el desapalancamiento no simuló`); return false;
+  }
+
+  // ---------------------------------------------------------------- retiro parcial a la wallet (fondeo de los live, 2026-12-09)
+  /** Desapalancamiento del retiro: fracción `frac` de la liquidez, flash = esa fracción de la deuda de Revert, y de XLend sale solo
+   *  lo del flash (×1.002 + 1: lo que sobra repaga Revert dentro del contrato). Respaldo: un poco más de USDC de XLend. */
+  withdrawDeleverageTxs(r, frac) {
+    const id = this.s.tokenId, liq = BigInt(Math.floor(Number(r.pos.liquidity) * frac));
+    const flash = r.li.debt * BigInt(Math.round(frac * 1e9)) / 1_000_000_000n;
+    return [1.002, 1.05, 1.1].map((k) => ({ k, flash, tx: this.mgr("deleverage", [{ tokenId: id, liquidity: liq, withdrawUsdc: flash * BigInt(Math.round(k * 1000)) / 1000n + 1n, sellToken0: false, swapAmountIn: 0n, swapMinOut: 0n, close: false, deadline: this.dl() }, flash]) }));
+  }
+  planFor(r, usd) { return withdrawPlan2({ equity: r.equity, rDebt: r.rDebt, xColl: r.xColl, xDebt: r.xDebt, lt: r.lt }, usd); }
+  /** Revisa (sin tocar nada) si se puede retirar `usd` ahora: condiciones, plan y eth_call del desapalancamiento. */
+  async rehearseWithdraw(usd) {
+    if (!this.live || !this.s?.tokenId || !this.s?.manager || this.s.closed) return { ok: false, fatal: true, why: "la espejo no tiene posición abierta" };
+    const r = await this.read(), cfg = this.cfg;
+    if (!r.inRange) return { ok: false, why: "la espejo está fuera de rango" };
+    if (r.h.revert < cfg.revertTrigger || r.h.xlend < cfg.xlendTrigger) return { ok: false, why: `las saludes de la espejo están bajo su disparador (Revert ${r.h.revert.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})` };
+    const plan = this.planFor(r, usd);
+    if (!plan.ok) return plan;
+    if (plan.hx < cfg.xlendFloor) return { ok: false, why: `salud de XLend esperada ${plan.hx.toFixed(3)}, bajo su piso ${cfg.xlendFloor}` };
+    let last = null;
+    for (const t of this.withdrawDeleverageTxs(r, plan.frac)) {
+      try { await this.sim(t.tx); return { ok: true, r, plan, k: t.k, tx: t.tx, text: `reduce ${(plan.frac * 100).toFixed(2)} % de todo (flash $${plan.flash.toFixed(2)}, XLend ×${t.k}) y luego saca $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)} (ahora ${r.h.xlend.toFixed(3)}), Revert ${r.h.revert.toFixed(3)}; capital $${r.equity.toFixed(2)}` }; }
+      catch (e) { last = e; }
+    }
+    return { ok: false, why: `el desapalancamiento no simula · ${(last?.shortMessage || last?.message || String(last)).slice(0, 140)}` };
+  }
+  /** Retiro de `usd` USDC a la wallet. Paso 1: desapalanca la fracción del plan. Paso 2: saca el USDC de XLend (xlendWithdraw) y lo
+   *  manda a la wallet (sweep). Si el paso 2 falla, la siguiente llamada sigue desde ahí (no desapalanca dos veces). Lo depositado y la
+   *  base del inicio común bajan exactamente lo que llegó a la wallet, así el resultado no cambia por el retiro.
+   *  { ok, usd } | { ok: false, why, fatal? }. */
+  async withdrawToWallet(usd, why = "retiro") {
+    if (!this.live || !this.s?.tokenId || !this.s?.manager || this.s.closed) return { ok: false, fatal: true, why: "la espejo no tiene posición abierta" };
+    if (this.busy) return { ok: false, why: "la espejo está ocupada" };
+    this.busy = true;
+    try {
+      const m = this.s.manager, w = (this.s.wd ??= { n: 0, usd: 0, pending: null });
+      let p = w.pending;
+      if (p?.unconfirmed) {
+        // el envío del paso 1 no confirmó: se decide por la deuda de Revert si de verdad se desapalancó (nunca se repite a ciegas)
+        const r = await this.read();
+        if (r.rDebt < p.rDebtBefore * (1 - p.frac / 2)) { p.unconfirmed = false; await this.save(); await this.note(`retiro: el desapalancamiento sí entró (deuda Revert $${p.rDebtBefore.toFixed(2)} → $${r.rDebt.toFixed(2)}) · sigue el paso 2`); }
+        else { w.pending = null; await this.save(); return { ok: false, why: `el desapalancamiento del retiro no entró (deuda Revert sigue en $${r.rDebt.toFixed(2)}) · se reintenta desde el principio` }; }
+      }
+      if (!p) {
+        this.busy = false; const h = await this.rehearseWithdraw(usd); this.busy = true; // rehearse no toma el candado
+        if (!h.ok) return h;
+        await this.note(`retiro de $${h.plan.X.toFixed(2)} (${why}): ensayo OK · ${h.text} · se envía`);
+        p = w.pending = { usd, X: h.plan.X, frac: h.plan.frac, t: Date.now(), equityBefore: h.r.equity, lpBefore: h.r.lpValue, rDebtBefore: h.r.rDebt, unconfirmed: true };
+        await this.save();
+        await this.send(`retiro de $${h.plan.X.toFixed(2)} (${why}): desapalanca ${(h.plan.frac * 100).toFixed(2)} % con flashloan`, h.tx);
+        p.unconfirmed = false; await this.save();
+      }
+      const usdc = this.c(NLP.USDC), amt = BigInt(Math.round(p.X * 1e6));
+      const before = await usdc.balanceOf(this.me), inMgr = await usdc.balanceOf(m);
+      if (inMgr < amt) await this.send(`retiro: $${(Number(amt - inMgr) / 1e6).toFixed(2)} de USDC de XLend`, this.mgr("xlendWithdraw", [NLP.USDC, amt - inMgr]));
+      await this.send(`retiro: $${p.X.toFixed(2)} de USDC a la wallet`, this.mgr("sweep", [NLP.USDC, amt]));
+      const got = Number((await usdc.balanceOf(this.me)) - before) / 1e6;
+      trackCapital(this.s);
+      if (this.s.entry) { this.s.entry.usd = +(this.s.entry.usd - got).toFixed(2); this.s.baseUsd = this.s.entry.usd; }
+      if (this.s.base) this.s.base.equity -= got;
+      w.n++; w.usd = +(w.usd + got).toFixed(2); w.pending = null; w.last = { t: Date.now(), usd: got, why };
+      (w.log ??= []).push({ t: Date.now(), usd: got, why }); w.log = w.log.slice(-30);
+      await this.save();
+      const n = await this.read().catch(() => null);
+      await this.note(`retiro ${w.n} hecho: $${got.toFixed(2)} a la wallet (${why}) · antes: capital $${p.equityBefore.toFixed(2)} LP $${p.lpBefore.toFixed(2)}${n ? ` · después: capital $${n.equity.toFixed(2)} LP $${n.lpValue.toFixed(2)} salud Revert ${n.h.revert.toFixed(3)} XLend ${n.h.xlend.toFixed(3)} · neto ETH $${n.net.eth.toFixed(2)} BTC $${n.net.btc.toFixed(2)}` : ""} · depositado en total $${this.s.entry?.usd} (retirado $${w.usd.toFixed(2)} en ${w.n})`);
+      return { ok: true, usd: got };
+    } catch (e) { return { ok: false, why: (e.shortMessage || e.message || String(e)).slice(0, 160) }; }
+    finally { this.busy = false; await this.save().catch(() => {}); }
   }
 
   /** Cierra todo: repaga Revert, saca el NFT, cada moneda repaga su deuda (swap del sobrante hacia la otra), retira el USDC; saldos al dueño. */
