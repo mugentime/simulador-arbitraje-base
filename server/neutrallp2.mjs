@@ -142,6 +142,7 @@ export class NeutralLp2 {
       addWaitH: Number(process.env.NLP2_ADD_WAIT_H ?? 4), // cuánto espera el depósito a que el fondeo complete el objetivo
       addOwedMaxUsd: Number(process.env.NLP2_ADD_OWED_MAX_USD ?? process.env.NLP2_ADD_USD ?? 0), // tope de lo que se arrastra de días anteriores
       addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original", "arcadia" o "beefy-op" (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
+      addFrom: String(process.env.NLP_ADD_FROM ?? "").trim().toLowerCase(), // de dónde sale el dinero del depósito del día: "" = wallet y fondeo; "arcadia" = se retira de la arcadia (Jose 2026-12-09)
       newManager: process.env.NLP2_NEW_MANAGER || null, // etiqueta: sin posición abierta, despliega el contrato de esta versión
     };
     this.busy = false; this.timer = null; this.lastLine = 0; this.lastRates = 0; this.lastRateAlert = 0;
@@ -406,10 +407,17 @@ export class NeutralLp2 {
     const cfg = this.cfg, now = Date.now(), m = this.s.manager;
     if (now - (this.s.lastCompoundTry ?? 0) < cfg.compoundCooldownMin * 60_000) return false;
     if (!this.canCompound) { this.s.lastCompoundTry = now; if (now - (this.s.compoundNoteAt ?? 0) > 24 * 3600_000) { this.s.compoundNoteAt = now; await this.note(`depósito de $${cfg.addUsd}: este contrato es de la versión anterior y no puede agregar capital`); } return false; }
-    const usdc = this.c(NLP.USDC), inMgr = Number(await usdc.balanceOf(m)) / 1e6, inWallet = Number(await usdc.balanceOf(this.me)) / 1e6;
-    const target = this.addTarget, have = inMgr + inWallet;
+    const usdc = this.c(NLP.USDC), inMgr = Number(await usdc.balanceOf(m)) / 1e6;
+    let inWallet = Number(await usdc.balanceOf(this.me)) / 1e6;
+    const target = this.addTarget, dueAt = (this.s.addAt ?? 0) + cfg.addEveryH * 3600_000;
+    // el dinero del depósito sale de otra posición (NLP_ADD_FROM): se retira una vez por depósito y luego sigue como siempre
+    if (cfg.addFrom && cfg.addFrom !== cfg.addTo && this.s.addFromFor !== dueAt) {
+      const took = await this.takeFrom(cfg.addFrom, Math.max(0, target - inMgr), dueAt);
+      if (took === false) return false;
+      if (took === true) inWallet = Number(await usdc.balanceOf(this.me)) / 1e6;
+    }
+    const have = inMgr + inWallet;
     // falta USDC en Base: el fondeo lo trae de otras cadenas (una acción por vuelta) y el depósito espera a que llegue
-    const dueAt = (this.s.addAt ?? 0) + cfg.addEveryH * 3600_000;
     if (have < target - 0.5 && this.fund) {
       if (this.s.addDueAt !== dueAt) { this.s.addDueAt = dueAt; this.s.addDueSeen = now; }
       const waited = now - (this.s.addDueSeen ?? now);
@@ -438,6 +446,37 @@ export class NeutralLp2 {
     const usdcIn = BigInt(Math.floor(Math.max(0, Math.min(inWallet, amount - inMgr)) * 1e6));
     if (usdcIn > 0n && (await usdc.allowance(this.me, m)) < usdcIn) await this.send("approve USDC → NeutralLpManagerV2", { to: NLP.USDC, data: I.encodeFunctionData("approve", [m, usdcIn]) });
     return this.compound(r, { extraUsd: inMgr + Number(usdcIn) / 1e6, usdcIn, force: true });
+  }
+
+  /** Toma `usd` de la posición `who` (NLP_ADD_FROM) y lo deja en la wallet para el depósito del día. true = tomado; false =
+   *  pospuesto (reintenta tras el enfriamiento); null = no se pudo (sin retiro programado, sin capital o NLP2_ADD_WAIT_H horas
+   *  sin lograrlo): el depósito sigue con la wallet y el fondeo de siempre. */
+  async takeFrom(who, usd, dueAt) {
+    const cfg = this.cfg, now = Date.now();
+    if (this.s.addFromDue !== dueAt) { this.s.addFromDue = dueAt; this.s.addFromSeen = now; }
+    const src = who === "arcadia" ? this.arcadia : null;
+    if (!src?.withdrawToWallet || !(usd >= 1)) {
+      this.s.addFromFor = dueAt;
+      if (!(usd >= 1)) return null;
+      if (now - (this.s.addFromNoteAt ?? 0) > 20 * 3600_000) { this.s.addFromNoteAt = now; await this.note(`depósito del día: NLP_ADD_FROM=${who} no puede retirar (solo está programada la arcadia) · se fondea con la wallet como siempre`); }
+      return null;
+    }
+    this.s.lastCompoundTry = now;
+    const res = await src.withdrawToWallet(usd, `depósito del día → ${cfg.addTo}`);
+    if (res.ok) {
+      this.s.addFromFor = dueAt; this.s.takenN = (this.s.takenN ?? 0) + 1; this.s.takenUsd = +((this.s.takenUsd ?? 0) + res.usd).toFixed(2);
+      await this.save();
+      await this.note(`depósito del día: $${res.usd.toFixed(2)} tomados de la ${who} (NLP_ADD_FROM=${who}) · tomados en total $${this.s.takenUsd.toFixed(2)} en ${this.s.takenN}`);
+      this.s.lastCompoundTry = 0; // el depósito sigue en esta misma vuelta
+      return true;
+    }
+    if (res.fatal || now - (this.s.addFromSeen ?? now) >= cfg.addWaitH * 3600_000) {
+      this.s.addFromFor = dueAt;
+      await this.note(`depósito del día: no se pudo tomar de la ${who} · ${res.why} · se fondea con la wallet como siempre`);
+      return null;
+    }
+    await this.note(`depósito del día: tomar $${usd.toFixed(2)} de la ${who} pospuesto · ${res.why} · reintenta en ${cfg.compoundCooldownMin} min`);
+    return false;
   }
 
   get beefy() { return typeof this._beefy === "function" ? this._beefy() : this._beefy; }

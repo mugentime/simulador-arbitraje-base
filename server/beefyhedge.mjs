@@ -70,6 +70,27 @@ export function perf(capital, deposited, sinceMs, now = Date.now(), avg = deposi
   const res = capital - deposited, days = (now - sinceMs) / 86400_000;
   return { res, pct: avg > 0 ? res / avg * 100 : 0, perDay: days > 0.02 && avg > 0 ? res / avg * 100 / days : null, days };
 }
+/** Pérdida impermanente abierta, como fracción del valor del LP, de una posición concentrada [pa, pb] acuñada en su centro
+ *  geométrico y vista al precio p (las tres en las mismas unidades; la fracción no depende de cuál moneda es la base). */
+export function openIlFrac(p, pa, pb) {
+  if (!(pa > 0 && pb > pa && p > 0)) return 0;
+  const a = Math.sqrt(pa), b = Math.sqrt(pb), c = Math.sqrt(a * b), s = Math.min(b, Math.max(a, Math.sqrt(p)));
+  const x = 1 / s - 1 / b, y = s - a, P = p; // montos con L = 1 al precio p (limitados al rango)
+  const V = x * P + y, H = (1 / c - 1 / b) * P + (c - a);
+  return V > 0 ? (V - H) / V : 0;
+}
+/** Separa el resultado de la beefy-op (Jose 2026-12-09: "Cómo que sin dato. Arregla eso"). Todo en USD.
+ *  comisiones = participaciones del CLM que el vault agregó al componer sus recompensas (vault × ppfs − lo que metimos) × valor
+ *  por participación; pérdida impermanente = (lo que metimos al CLM, valuado hoy) − (las monedas de cada entrada, valuadas hoy);
+ *  abierta = la del rango actual de Beefy (estimada con su rango principal); fijada = el resto (lo que Beefy fijó al re-centrar);
+ *  lo demás = resultado − comisiones − pérdida impermanente (corto, funding, reajustes, puentes, margen y desfase de cobertura). */
+export function splitOp({ ourSh, tranches, vpsUsd, px, lpUsd, openFrac, result }) {
+  const baseSh = tranches.reduce((z, t) => z + t.sh, 0);
+  const fees = Math.max(0, ourSh - baseSh) * vpsUsd;
+  const hold = tranches.reduce((z, t) => z + t.eth * px + t.usdc, 0);
+  const il = baseSh * vpsUsd - hold, open = openFrac * lpUsd, fixed = il - open;
+  return { fees, il, open, fixed, rest: result - fees - il, price: result - fees };
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // campos de una entrada al CLM (los demás del run son direcciones ya resueltas del vault/CLM y se reusan en los depósitos)
 const ENTRY_KEYS = ["ethIn", "usdcIn", "xIn", "usdcForClm", "ratio", "clmShares", "used", "leftover", "cleanup", "mooShares", "txs", "clmOut", "usdcOut", "partial", "claimedStable"];
@@ -121,6 +142,22 @@ export class BeefyHedge {
     this.wallet0 = new ethers.Wallet(process.env.PRIVATE_KEY.trim());
     this.hl = await new HlMain({ privateKey: process.env.PRIVATE_KEY.trim() }).init();
     if (this.s.run) this.run = this.s.run;
+    this.backfillTranches();
+  }
+  /** Entradas al CLM (participaciones y monedas al entrar) para separar comisiones y pérdida impermanente. La apertura del 4 dic
+   *  se tomó de su línea "ABIERTA" (LP 0.06896 ETH + $7.39; su "used" quedó en cero por la falla de RPC); los depósitos, de las
+   *  monedas que tomó el CLM, escaladas por las participaciones del sobrante reinvertido. */
+  backfillTranches() {
+    if (this.s.tranches || !this.s.opened || !this.run?.clmShares) return;
+    const sh = (x) => Number(BigInt(x)) / 1e18;
+    const t = [{ t: this.s.opened.at, sh: sh(this.run.clmShares), eth: 0.06896, usdc: 7.39, src: "apertura" }];
+    const a = this.s.add, ar = a?.run;
+    if (a?.done && ar?.clmShares && ar.used) {
+      const added = BigInt(ar.cleanup?.added ?? "0"), first = BigInt(ar.clmShares) - added, k = first > 0n ? Number(BigInt(ar.clmShares)) / Number(first) : 1;
+      const [u0, u1] = ar.used.map((x) => Number(BigInt(x))), [uU, uE] = this.run.usdcIs0 ? [u0, u1] : [u1, u0];
+      t.push({ t: a.t, sh: sh(ar.clmShares), eth: uE / 1e18 * k, usdc: uU / 1e6 * k, src: `depósito ${a.n}` });
+    }
+    this.s.tranches = t;
   }
   useRpc(i) {
     this.rpcIdx = i % BH.RPCS.length;
@@ -197,9 +234,12 @@ export class BeefyHedge {
     const b = this.s.base ?? { opUsdc: 0, opWeth: 0, hl: 0 };
     const loose$ = Math.max(0, Number(wU) / 1e6 - b.opUsdc) + Math.max(0, Number(wE) / 1e18 - b.opWeth) * px;
     const h = await this.hl.state(BH.COIN);
-    let inRange = null;
-    try { const [st] = await this.c(r.clm, "strategy"); const [[lo, hi], [p]] = await Promise.all([this.c(st, "range"), this.c(st, "price")]); inRange = p >= lo && p <= hi; } catch {}
-    return { px, funding, lpEth, lpUsdc, lp, loose: loose$, h, inRange, hlOwn: h.account - b.hl, capital: lp + loose$ + (h.account - b.hl) };
+    let inRange = null, openFrac = null;
+    try { const [st] = await this.c(r.clm, "strategy"); const [[lo, hi], [p]] = await Promise.all([this.c(st, "range"), this.c(st, "price")]); inRange = p >= lo && p <= hi; openFrac = openIlFrac(Number(p), Number(lo), Number(hi)); } catch {}
+    const ourSh = Number(vs * ppfs / 10n ** 18n + loose) / 1e18, ts$ = Number(ts) / 1e18;
+    const [bU, bE] = r.usdcIs0 ? [b0, b1] : [b1, b0], vpsUsd = ts$ > 0 ? (Number(bE) / 1e18 * px + Number(bU) / 1e6) / ts$ : 0;
+    const perSh = ts$ > 0 ? { eth: Number(bE) / 1e18 / ts$, usdc: Number(bU) / 1e6 / ts$ } : null;
+    return { px, funding, lpEth, lpUsdc, lp, loose: loose$, h, inRange, openFrac, ourSh, vpsUsd, perSh, hlOwn: h.account - b.hl, capital: lp + loose$ + (h.account - b.hl) };
   }
 
   // ---------------------------------------------------------------- ciclo
@@ -311,7 +351,15 @@ export class BeefyHedge {
     // base = capital al quedar cubierta (Jose 2026-12-04 17:02: la pérdida del arranque, por la falla de RPC, no es de la estrategia)
     const base0 = o.capital0 ?? o.deposited, cb = capitalBase(base0, o.at, this.s.adds ?? []), base = cb.base;
     const p = perf(r.capital, base, o.at, Date.now(), cb.avg), net = r.lpEth + r.h.size;
-    return `lp-beefy-op: vault ${this.cfg.vaultId} · LP $${r.lp.toFixed(2)} (${r.lpEth.toFixed(5)} ETH + $${r.lpUsdc.toFixed(2)} USDC) ${r.inRange === false ? "FUERA de rango" : r.inRange ? "en rango" : ""} · corto ${r.h.size} ETH · neto ETH ${net >= 0 ? "+" : ""}$${(net * r.px).toFixed(2)} · Hyperliquid $${r.hlOwn.toFixed(2)} margen usado ${(r.h.usage * 100).toFixed(0)} %${r.h.liqPx ? ` liq $${r.h.liqPx}` : ""} · funding cobrado $${r.h.funding.toFixed(3)} · reajustes ${this.s.rebal} (comisiones ≈ $${this.s.rebalFeeUsd.toFixed(3)}) · puentes $${this.s.bridgeFeeUsd.toFixed(2)} · suelto en Optimism $${r.loose.toFixed(2)} · capital $${r.capital.toFixed(2)} (base al abrir $${base0.toFixed(2)}${cb.n ? ` + depósitos $${cb.addUsd.toFixed(2)} en ${cb.n} = $${base.toFixed(2)}; capital promedio $${cb.avg.toFixed(2)}` : ""}; depositado $${o.deposited.toFixed(2)}, arranque ${(base0 - o.deposited) >= 0 ? "+" : "−"}$${Math.abs(base0 - o.deposited).toFixed(2)} fuera del resultado) · resultado ${p.res >= 0 ? "+" : "−"}$${Math.abs(p.res).toFixed(2)} (${p.pct.toFixed(2)} %) en ${(p.days * 24).toFixed(1)} h${p.perDay != null ? ` = ${p.perDay.toFixed(3)} %/día` : ""} · ETH $${r.px}`;
+    return `lp-beefy-op: vault ${this.cfg.vaultId} · LP $${r.lp.toFixed(2)} (${r.lpEth.toFixed(5)} ETH + $${r.lpUsdc.toFixed(2)} USDC) ${r.inRange === false ? "FUERA de rango" : r.inRange ? "en rango" : ""} · corto ${r.h.size} ETH · neto ETH ${net >= 0 ? "+" : ""}$${(net * r.px).toFixed(2)} · Hyperliquid $${r.hlOwn.toFixed(2)} margen usado ${(r.h.usage * 100).toFixed(0)} %${r.h.liqPx ? ` liq $${r.h.liqPx}` : ""} · funding cobrado $${r.h.funding.toFixed(3)} · reajustes ${this.s.rebal} (comisiones ≈ $${this.s.rebalFeeUsd.toFixed(3)}) · puentes $${this.s.bridgeFeeUsd.toFixed(2)} · suelto en Optimism $${r.loose.toFixed(2)} · capital $${r.capital.toFixed(2)} (base al abrir $${base0.toFixed(2)}${cb.n ? ` + depósitos $${cb.addUsd.toFixed(2)} en ${cb.n} = $${base.toFixed(2)}; capital promedio $${cb.avg.toFixed(2)}` : ""}; depositado $${o.deposited.toFixed(2)}, arranque ${(base0 - o.deposited) >= 0 ? "+" : "−"}$${Math.abs(base0 - o.deposited).toFixed(2)} fuera del resultado) · resultado ${p.res >= 0 ? "+" : "−"}$${Math.abs(p.res).toFixed(2)} (${p.pct.toFixed(2)} %) en ${(p.days * 24).toFixed(1)} h${p.perDay != null ? ` = ${p.perDay.toFixed(3)} %/día` : ""}${this.splitText(r, p.res)} · ETH $${r.px}`;
+  }
+  splitText(r, result) {
+    try {
+      if (!this.s.tranches?.length || r.ourSh == null || !(r.vpsUsd > 0) || r.openFrac == null) return " · separación: SIN DATO";
+      const x = splitOp({ ourSh: r.ourSh, tranches: this.s.tranches, vpsUsd: r.vpsUsd, px: r.px, lpUsd: r.lp, openFrac: r.openFrac, result });
+      const sg = (v) => `${v >= 0 ? "+" : "−"}$${Math.abs(v).toFixed(2)}`;
+      return ` = comisiones ${sg(x.fees)} (recompensas que Beefy compuso) + precio ${sg(x.price)} · precio ${sg(x.price)} = pérdida impermanente ${sg(x.il)} (fija en re-centrados de Beefy ${sg(x.fixed)} + abierta ${sg(x.open)} estimada con su rango, se recupera si el precio regresa) + lo demás ${sg(x.rest)} (corto, funding, reajustes, puentes y desfase de cobertura)`;
+    } catch { return " · separación: SIN DATO"; }
   }
 
   /** Depósito del día dirigido a la beefy-op (NLP_ADD_TO=beefy-op; lo llama lp-neutral2, que lleva el calendario y el fondeo).
@@ -373,6 +421,7 @@ export class BeefyHedge {
         await this.note(`reajuste del corto por el depósito ${a.n}: ${o.isBuy ? "compra" : "venta"} ${f.sz} ETH a $${f.px} · ETH del LP ${r.lpEth.toFixed(5)} · corto antes ${r.h.size}`);
       }
       const r2 = await this.read(), o0 = this.s.opened, cb = capitalBase(o0.capital0 ?? o0.deposited, o0.at, this.s.adds ?? []);
+      if (a.run?.clmShares && r2.perSh) { const sh = Number(BigInt(a.run.clmShares)) / 1e18; (this.s.tranches ??= []).push({ t: a.t, sh, eth: sh * r2.perSh.eth, usdc: sh * r2.perSh.usdc, src: `depósito ${a.n}` }); }
       a.step = "hecho"; a.done = true; a.capAfter = r2.capital; this.s.peak = Math.max(this.s.peak ?? 0, r2.capital); this.lastLine = 0;
       await this.note(`depósito ${a.n} hecho: $${a.usd.toFixed(2)} · antes: capital $${a.capBefore != null ? a.capBefore.toFixed(2) : "?"} · después: capital $${r2.capital.toFixed(2)} · LP $${r2.lp.toFixed(2)} (${r2.lpEth.toFixed(5)} ETH + $${r2.lpUsdc.toFixed(2)}) · corto ${r2.h.size} ETH · depositado en total $${cb.base.toFixed(2)} (base al abrir $${(o0.capital0 ?? o0.deposited).toFixed(2)} + $${cb.addUsd.toFixed(2)} en ${cb.n})`);
       await this.save();

@@ -89,6 +89,19 @@ export function neutralSwap({ x0, dW, px }, slipBps = 80) {
   return { sellToken0: false, amountIn: BigInt(Math.floor(amountIn)), minOut: BigInt(Math.floor(amountIn / px * k)) };
 }
 
+/** Retiro de `usd` USDC de la arcadia (Jose 2026-12-09: "Comienza a tomar los fondos de las otras dos estrategias", primero la
+ *  arcadia): reduce todo en la misma fracción (LP, deuda WETH de XLend, cbBTC de XLend y deuda de Arcadia, sin cambiar el neto)
+ *  y saca esa fracción del colateral USDC de XLend. frac = X / USDC de XLend, así la salud de XLend queda como estaba (o mejor
+ *  si el LP tiene más WETH que la deuda). Montos en USD. fatal: la arcadia ya no tiene capital para ese retiro. */
+export function withdrawPlan3({ aU, aBusd, dWusd, a0usd, equity }, usd, { ltU = NLP3.LT_USDC, ltB = NLP3.LT_BTC, minLeft = 25 } = {}) {
+  const X = +(usd + 0.05).toFixed(2);
+  if (equity - X < minLeft) return { ok: false, fatal: true, why: `la arcadia vale $${equity.toFixed(2)}: tras sacar $${X.toFixed(2)} quedaría menos de $${minLeft}` };
+  if (!(aU > X * 1.05)) return { ok: false, fatal: true, why: `USDC en XLend $${aU.toFixed(2)}: no alcanza para sacar $${X.toFixed(2)}` };
+  const frac = Math.min(0.95, X / aU);
+  const debt = dWusd - Math.min(dWusd, frac * a0usd), coll = (aU - X) * ltU + aBusd * (1 - frac) * ltB;
+  return { ok: true, X, frac, hx: debt > 0 ? coll / debt : Infinity };
+}
+
 export class NeutralLp3 {
   constructor({ executor, provider, store, diag, peer }) {
     this.x = executor; this._p = provider; this.store = store; this.diag = diag; this.peer = peer ?? null;
@@ -321,6 +334,8 @@ export class NeutralLp3 {
     if (!this.borrowChecked) { this.borrowChecked = true; const ok = await this.checkBorrow(); if (ok === false) await this.arcadiaDiag().catch((e) => this.note(`diagnóstico Arcadia: error ${(e.shortMessage || e.message || String(e)).slice(0, 140)}`)); }
     // 2c) ensayo del depósito del día contra el estado real, una vez por arranque (solo lectura): dice si NLP_ADD_TO=arcadia va a simular
     if (!this.rehearsed && r.inRange) { this.rehearsed = true; await this.rehearseDeposit(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
+    // 2d) una vez por arranque, si el depósito del día se toma de la arcadia (NLP_ADD_FROM=arcadia): ensayo del desapalancamiento del retiro
+    if (!this.wdRehearsed && r.inRange && String(process.env.NLP_ADD_FROM ?? "").trim().toLowerCase() === "arcadia") { this.wdRehearsed = true; await this.rehearseWithdraw(r, Number(process.env.NLP2_ADD_USD ?? 50) || 50); }
     // 3) depósito periódico
     if (cfg.addUsd > 0 && r.inRange && Date.now() - (this.s.addAt ?? this.s.openedAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
   }
@@ -480,6 +495,60 @@ export class NeutralLp3 {
     finally { this.busy = false; await this.save().catch(() => {}); }
   }
 
+  planFor(r, usd) {
+    return withdrawPlan3({ aU: r.aU, aBusd: Number(r.aB) / 1e8 * r.btc, dWusd: Number(r.dW) / 1e18 * r.pr.eth, a0usd: r.am.a0 / 1e18 * r.pr.eth, equity: r.equity }, usd);
+  }
+
+  /** Ensayo (eth_call, no envía nada) del primer paso del retiro de `usd`: el desapalancamiento en la fracción del plan. */
+  async rehearseWithdraw(r, usd) {
+    const plan = this.planFor(r, usd);
+    if (!plan.ok) { await this.note(`ensayo del retiro de $${usd}: no aplica · ${plan.why} · no se envió nada`); return false; }
+    const liq = BigInt(Math.floor(Number(r.pos.liquidity) * plan.frac));
+    const tx = this.mgr("rebuild", [this.args({ removeLiquidity: liq, repayFirst: true, withdrawBtc: BigInt(Math.floor(Number(r.aB) * plan.frac)) }), r.debt * 1003n / 1000n + 10n]);
+    try { await this.sim(tx); await this.note(`ensayo del retiro de $${usd}: SIMULA BIEN (reduce ${(plan.frac * 100).toFixed(1)} % de todo y saca $${plan.X.toFixed(2)} de USDC de XLend; salud XLend esperada ${plan.hx.toFixed(3)}) · no se envió nada`); return true; }
+    catch (e) { await this.note(`ensayo del retiro de $${usd}: NO SIMULA · ${(e.shortMessage || e.message || String(e)).slice(0, 160)} · no se envió nada`); return false; }
+  }
+
+  /** Retiro de `usd` USDC a la wallet para el depósito del día de otra posición (NLP_ADD_FROM=arcadia; lo llama lp-neutral2).
+   *  Paso 1: desapalanca la fracción del plan (el WETH repaga XLend, el cbBTC repaga Arcadia). Paso 2: saca el USDC de XLend y lo
+   *  manda a la wallet. Si el paso 2 falla, la siguiente llamada sigue desde ahí (no desapalanca dos veces). Lo depositado baja
+   *  exactamente lo que llegó a la wallet, así el resultado no cambia por el retiro. { ok, usd } | { ok: false, why, fatal? }. */
+  async withdrawToWallet(usd, why = "retiro") {
+    if (!this.live || !this.s?.tokenId || !this.s?.manager) return { ok: false, fatal: true, why: "la arcadia no tiene posición abierta" };
+    if (this.busy) return { ok: false, why: "la arcadia está ocupada" };
+    this.busy = true;
+    try {
+      const cfg = this.cfg, m = this.s.manager, w = (this.s.wd ??= { n: 0, usd: 0, pending: null });
+      let p = w.pending;
+      if (!p) {
+        const r = await this.read();
+        if (!r.inRange) return { ok: false, why: "la arcadia está fuera de rango" };
+        if (r.h.arc < cfg.arcTrigger || r.h.xlend < cfg.xlendTrigger) return { ok: false, why: `las saludes de la arcadia están bajo su disparador (Arcadia ${r.h.arc.toFixed(3)}, XLend ${r.h.xlend.toFixed(3)})` };
+        const plan = this.planFor(r, usd);
+        if (!plan.ok) return plan;
+        if (plan.hx < cfg.xlendFloor) return { ok: false, why: `salud de XLend esperada ${plan.hx.toFixed(3)}, bajo su piso ${cfg.xlendFloor}` };
+        p = { usd, X: plan.X, frac: plan.frac, t: Date.now(), equityBefore: r.equity, lpBefore: r.lp };
+        const ok = await this.deleverage(r, plan.frac, `retiro de $${plan.X.toFixed(2)} (${why})`);
+        if (!ok) return { ok: false, why: "el desapalancamiento del retiro no simuló" };
+        this.s.deleverages = Math.max(0, this.s.deleverages - 1); // no fue por salud: no cuenta como desapalancamiento
+        w.pending = p; await this.save();
+      }
+      const usdc = this.c(NLP.USDC), amt = BigInt(Math.round(p.X * 1e6));
+      const before = await usdc.balanceOf(this.me), inMgr = await usdc.balanceOf(m);
+      if (inMgr < amt) await this.send(`retiro: $${(Number(amt - inMgr) / 1e6).toFixed(2)} de USDC de XLend`, this.mgr("xlendWithdraw", [NLP.USDC, amt - inMgr]));
+      await this.send(`retiro: $${p.X.toFixed(2)} de USDC a la wallet`, this.mgr("sweep", [NLP.USDC, amt]));
+      const got = Number((await usdc.balanceOf(this.me)) - before) / 1e6;
+      trackCapital(this.s);
+      if (this.s.entry) this.s.entry.usd = +(this.s.entry.usd - got).toFixed(2);
+      w.n++; w.usd = +(w.usd + got).toFixed(2); w.pending = null; w.last = { t: Date.now(), usd: got };
+      await this.save();
+      const n = await this.read().catch(() => null);
+      await this.note(`retiro ${w.n} hecho: $${got.toFixed(2)} a la wallet (${why}) · antes: capital $${p.equityBefore.toFixed(2)} LP $${p.lpBefore.toFixed(2)}${n ? ` · después: capital $${n.equity.toFixed(2)} LP $${n.lp.toFixed(2)} salud Arcadia ${n.h.arc.toFixed(3)} XLend ${n.h.xlend.toFixed(3)} · neto ETH $${n.net.eth.toFixed(2)} BTC $${n.net.btc.toFixed(2)}` : ""} · depositado en total $${this.s.entry?.usd} (retirado $${w.usd.toFixed(2)} en ${w.n})`);
+      return { ok: true, usd: got };
+    } catch (e) { return { ok: false, why: (e.shortMessage || e.message || String(e)).slice(0, 160) }; }
+    finally { this.busy = false; await this.save().catch(() => {}); }
+  }
+
   /** Reduce todo en proporción `frac`: retira esa parte de la liquidez (el WETH repaga XLend) y del cbBTC de XLend (repaga Arcadia). */
   async deleverage(r, frac, why) {
     const liq = BigInt(Math.floor(Number(r.pos.liquidity) * frac));
@@ -563,7 +632,7 @@ export class NeutralLp3 {
     const e = this.s.entry;
     const days = (Date.now() - (this.s.openedAt ?? Date.now())) / 86400_000, avg = avgCapital(this.s);
     const gain = e ? l.equity - e.usd : 0;
-    return `lp-neutral3: #${this.s.tokenId} · LP $${l.lp.toFixed(2)} ${l.inRange ? "en rango" : "FUERA de rango"} · Arcadia deuda $${l.debtUsd.toFixed(2)} salud ${l.arc.toFixed(3)} (abrir ${l.arcOpen.toFixed(3)}) · XLend colateral USDC $${l.aU.toFixed(2)} + cbBTC $${l.aBUsd.toFixed(2)} deuda WETH $${l.dWUsd.toFixed(2)} salud ${l.xlend.toFixed(3)} · neto ETH $${l.net.eth.toFixed(2)} BTC $${l.net.btc.toFixed(2)}${l.fees != null ? ` · comisiones por cobrar $${l.fees.toFixed(3)} · cobradas $${(this.s.feesCollectedUsd ?? 0).toFixed(3)}` : ""} · capital $${l.equity.toFixed(2)}${e ? ` (depositado $${e.usd}, ${gain >= 0 ? "+" : "−"}$${Math.abs(gain).toFixed(2)} en ${days.toFixed(1)} d; capital promedio $${avg.toFixed(2)})` : ""}${e && this.s.il && l.fees != null ? ilText(this.s.il, gain - l.fees - (this.s.feesCollectedUsd ?? 0), l.ilOpen ?? null, "precio desde la apertura") : ""} · ETH $${l.eth.toFixed(0)} BTC $${l.btc.toFixed(0)} · re-centrados ${this.s.recenters} traspasos ${this.s.transfers} desapalancamientos ${this.s.deleverages}`;
+    return `lp-neutral3: #${this.s.tokenId} · LP $${l.lp.toFixed(2)} ${l.inRange ? "en rango" : "FUERA de rango"} · Arcadia deuda $${l.debtUsd.toFixed(2)} salud ${l.arc.toFixed(3)} (abrir ${l.arcOpen.toFixed(3)}) · XLend colateral USDC $${l.aU.toFixed(2)} + cbBTC $${l.aBUsd.toFixed(2)} deuda WETH $${l.dWUsd.toFixed(2)} salud ${l.xlend.toFixed(3)} · neto ETH $${l.net.eth.toFixed(2)} BTC $${l.net.btc.toFixed(2)}${l.fees != null ? ` · comisiones por cobrar $${l.fees.toFixed(3)} · cobradas $${(this.s.feesCollectedUsd ?? 0).toFixed(3)}` : ""} · capital $${l.equity.toFixed(2)}${e ? ` (depositado $${e.usd}, ${gain >= 0 ? "+" : "−"}$${Math.abs(gain).toFixed(2)} en ${days.toFixed(1)} d; capital promedio $${avg.toFixed(2)})` : ""}${e && this.s.il && l.fees != null ? ilText(this.s.il, gain - l.fees - (this.s.feesCollectedUsd ?? 0), l.ilOpen ?? null, "precio desde la apertura") : ""} · ETH $${l.eth.toFixed(0)} BTC $${l.btc.toFixed(0)} · re-centrados ${this.s.recenters} traspasos ${this.s.transfers} desapalancamientos ${this.s.deleverages}${this.s.wd?.n ? ` · retiros ${this.s.wd.n} ($${this.s.wd.usd.toFixed(2)})` : ""}`;
   }
   view() { return { ready: true, manager: this.s.manager, account: this.s.account, tokenId: this.s.tokenId, entry: this.s.entry, last: this.s.last, minArc: this.s.minArc, minXlend: this.s.minXlend, recenters: this.s.recenters, transfers: this.s.transfers, deleverages: this.s.deleverages, events: this.s.events.slice(0, 30), line: this.line(), cfg: { ...this.cfg, minEth: this.cfg.minEth.toString() } }; }
 }
