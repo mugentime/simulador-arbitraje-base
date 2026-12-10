@@ -220,6 +220,35 @@ export class LiveFund {
     }
   }
 
+  // ---------------------------------------------------------------- depósito del día a un live (NLP_ADD_TO=techo-lento|bb7)
+  // Jose 2026-12-10: "vamos a integrar todas las estrategias live a la carrera" → el depósito diario puede ir a la cuenta de
+  // Hyperliquid de un live de perpetuos. Usa el mismo puente (Relay) y los mismos chequeos que el fondeo.
+  liveDest(who) {
+    if (who === "techo-lento") return tlWallet().address;
+    if (who === "bb7") return ethers.getAddress(String(process.env.LIVE_BB7_ACCOUNT || "0xb1a3a235DEeA70E67Df4827c3cE6B9B14a4fa076").toLowerCase());
+    return null;
+  }
+  /** true-ish {ok, usd, out}; {ok:false, why, fatal?, sent?}: sent = puede haber salido dinero (no se reintenta). */
+  async depositToLive(who, usd) {
+    const dest = this.liveDest(who);
+    if (!dest) return { ok: false, why: `"${who}" no es un live conocido`, fatal: true };
+    const bad = this.checkDest({ tag: who === "techo-lento" ? "tl-deposito" : "bb7-deposito", dest });
+    if (bad) return { ok: false, why: bad, fatal: true };
+    if (this.busy) return { ok: false, why: "el fondeo de lives está ocupado" };
+    if (!(usd >= 5)) return { ok: false, why: `monto $${usd} muy chico` };
+    this.busy = true;
+    try {
+      const out = await this.relay(usd, dest, `depósito del día → ${who}`);
+      (this.s.deposits ??= []).push({ t: Date.now(), who, usd, out: out.out, txs: out.hashes }); this.s.deposits = this.s.deposits.slice(-60);
+      await this.save();
+      await this.note(`depósito del día → ${who} HECHO: $${usd.toFixed(2)} de Base → ~$${out.out.toFixed(2)} en Hyperliquid ${dest}`);
+      return { ok: true, usd, out: out.out };
+    } catch (err) {
+      const why = (err.shortMessage || err.message || String(err)).slice(0, 200);
+      return { ok: false, why, sent: !!err.sentMoney, fatal: !!err.sentMoney };
+    } finally { this.busy = false; }
+  }
+
   async relay(usd, dest, tag) {
     const me = this.me;
     const { q, amt } = await this.quote(usd, dest);

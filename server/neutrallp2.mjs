@@ -127,8 +127,9 @@ export function fixDeposit1115(s) {
 
 export class NeutralLp2 {
   /** peer: instancia de la v1 (NeutralLp); si existe se usa su proveedor, que ya maneja RPC privados y cambio por fallas. */
-  constructor({ executor, provider, store, diag, peer, arcadia, beefy }) {
+  constructor({ executor, provider, store, diag, peer, arcadia, beefy, lives }) {
     this.x = executor; this._p = provider; this.store = store; this.diag = diag; this.peer = peer ?? null;
+    this._lives = lives ?? null; // fondeo de lives (livefund.mjs): destino del depósito con NLP_ADD_TO=techo-lento|bb7 (Jose 2026-12-10)
     this._beefy = beefy ?? null; // lp-beefy-op (instancia o función): destino del depósito con NLP_ADD_TO=beefy-op (Jose 2026-12-08)
     this._arcadia = arcadia ?? null; // lp-neutral3 (instancia o función que la devuelve): destino del depósito con NLP_ADD_TO=arcadia
     this.cfg = {
@@ -157,7 +158,7 @@ export class NeutralLp2 {
       addMinUsd: Number(process.env.NLP2_ADD_MIN_USD ?? 20), // si la wallet tiene menos que el depósito completo, mete lo que haya desde este mínimo
       addWaitH: Number(process.env.NLP2_ADD_WAIT_H ?? 4), // cuánto espera el depósito a que el fondeo complete el objetivo
       addOwedMaxUsd: Number(process.env.NLP2_ADD_OWED_MAX_USD ?? process.env.NLP2_ADD_USD ?? 0), // tope de lo que se arrastra de días anteriores
-      addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original", "arcadia" o "beefy-op" (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
+      addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original", "arcadia", "beefy-op", "techo-lento" o "bb7" (lives, 2026-12-10) (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
       addFrom: String(process.env.NLP_ADD_FROM ?? "").trim().toLowerCase(), // de dónde sale el dinero del depósito del día: "" = wallet y fondeo; "arcadia" = se retira de la arcadia (Jose 2026-12-09)
       newManager: process.env.NLP2_NEW_MANAGER || null, // etiqueta: sin posición abierta, despliega el contrato de esta versión
     };
@@ -449,7 +450,7 @@ export class NeutralLp2 {
       return false;
     }
     // depósito del día dirigido a la original, a la arcadia o a la beefy-op: mismo calendario, mismo fondeo y misma cuenta de lo que queda debiendo
-    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op") {
+    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op" || cfg.addTo === "techo-lento" || cfg.addTo === "bb7") {
       const done = await this.addToPeer(target, inWallet, cfg.addTo);
       if (done !== null) return done;
     }
@@ -496,18 +497,32 @@ export class NeutralLp2 {
   }
 
   get beefy() { return typeof this._beefy === "function" ? this._beefy() : this._beefy; }
+  get lives() { return typeof this._lives === "function" ? this._lives() : this._lives; }
+  /** Destino live de perpetuos como "par" del depósito: manda el USDC de la wallet por Relay a su cuenta de Hyperliquid. */
+  livePeer(who) {
+    const lf = this.lives;
+    if (!lf?.depositToLive) return { depositFromWallet: async () => ({ ok: false, why: "el fondeo de lives no está activo (falta FUND_LIVES en el worker)", fatal: true }) };
+    return { depositFromWallet: (usd) => lf.depositToLive(who, usd) };
+  }
   get arcadia() { return typeof this._arcadia === "function" ? this._arcadia() : this._arcadia; }
   set arcadia(v) { this._arcadia = v; }
 
   /** Manda el depósito del día a la original, a la arcadia o a la beefy-op (`who`). true = hecho; false = pospuesto (reintenta); null = esa
    *  posición no puede recibir (contrato anterior o sin posición) y el depósito entra a la espejo, con aviso. */
   async addToPeer(target, inWallet, who = "original") {
-    const cfg = this.cfg, now = Date.now(), p = who === "arcadia" ? this.arcadia : who === "beefy-op" ? this.beefy : this.peer;
+    const live = who === "techo-lento" || who === "bb7";
+    const cfg = this.cfg, now = Date.now(), p = live ? this.livePeer(who) : who === "arcadia" ? this.arcadia : who === "beefy-op" ? this.beefy : this.peer;
     this.s.lastCompoundTry = now;
     const res = p?.depositFromWallet ? await p.depositFromWallet(Math.min(target, inWallet)) : { ok: false, why: `la ${who} no está activa`, fatal: true };
+    if (!res.ok && res.sent) {
+      // pudo haber salido dinero por el puente: nunca se repite ni se manda a otra posición; se da por hecho el día y se avisa
+      this.s.addAt = Date.now(); await this.save();
+      await this.note(`ALERTA depósito del día → ${who}: el puente falló después de enviar · ${res.why} · NO se repite: revisar a mano la cuenta de Hyperliquid`);
+      return true;
+    }
     if (res.ok) {
       this.s.addAt = Date.now();
-      const kN = who === "arcadia" ? "routed3" : who === "beefy-op" ? "routedOp" : "routed", kU = who === "arcadia" ? "routedUsd3" : who === "beefy-op" ? "routedUsdOp" : "routedUsd";
+      const kN = who === "arcadia" ? "routed3" : who === "beefy-op" ? "routedOp" : live ? `routedL_${who}` : "routed", kU = who === "arcadia" ? "routedUsd3" : who === "beefy-op" ? "routedUsdOp" : live ? `routedUsdL_${who}` : "routedUsd";
       this.s[kN] = (this.s[kN] ?? 0) + 1; this.s[kU] = (this.s[kU] ?? 0) + res.usd;
       const short = target - res.usd;
       this.s.addOwedUsd = short >= 0.5 ? +Math.min(cfg.addOwedMaxUsd, short).toFixed(2) : 0;
