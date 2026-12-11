@@ -29,6 +29,11 @@ const I = new ethers.Interface([
 ]);
 
 export const pad32 = (a) => ethers.zeroPadValue(ethers.getAddress(a), 32);
+/** Slot de almacenamiento de allowed[owner][spender] en un ERC20 cuyo mapping de permisos está en `slot` (pura). */
+export const allowanceSlot = (owner, spender, slot) => {
+  const inner = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(["address", "uint256"], [owner, slot]));
+  return ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(["address", "bytes32"], [spender, inner]));
+};
 export const toUnits = (usd) => BigInt(Math.floor(usd * 100)) * 10_000n; // a centavos, en 6 decimales
 /** Tx de Base para quemar `amt` USDC hacia la misma wallet en Arbitrum, transferencia estándar sin comisión (pura). */
 export function burnTx(me, amt) {
@@ -70,6 +75,24 @@ export class CctpLiveDeposit {
   }
   async bal(chain, token) { const { p } = this.f.chain(chain); return BigInt(await p.call({ to: token, data: I.encodeFunctionData("balanceOf", [this.me]) })); }
 
+  /** Sin approve todavía: simula la quema con eth_call + state override del permiso (allowance) de USDC en Base. El slot del
+   *  override se valida leyendo allowance() con el mismo override; si no cuadra, lo dice y no afirma nada de la quema. */
+  async simBurnOverride(base0, amt) {
+    // eth_call con override necesita un JsonRpcProvider; el proveedor del worker puede ser otro tipo: se usa el RPC público de Base
+    const base = typeof base0?.send === "function" && !(base0 instanceof ethers.FallbackProvider) ? base0 : new ethers.JsonRpcProvider(process.env.BASE_SIM_RPC || "https://mainnet.base.org", 8453, { staticNetwork: true });
+    const ov = (slot) => ({ [USDC.base]: { stateDiff: { [allowanceSlot(this.me, CCTP.messenger, slot)]: ethers.toBeHex(amt * 10n, 32) } } });
+    for (const slot of [10, 3, 52]) {
+      try {
+        const q = { to: USDC.base, data: I.encodeFunctionData("allowance", [this.me, CCTP.messenger]) };
+        const a = BigInt(await base.send("eth_call", [q, "latest", ov(slot)]));
+        if (a !== amt * 10n) continue;
+        try { await base.send("eth_call", [{ from: this.me, ...burnTx(this.me, amt) }, "latest", ov(slot)]); return "quema CCTP simula (con permiso simulado)"; }
+        catch (e) { return `quema NO simula: ${(e.shortMessage || e.message).slice(0, 80)}`; }
+      } catch { /* el RPC no acepta override o el slot no es: sigue */ }
+    }
+    return "quema: no se pudo simular sin approve (el RPC no aceptó el override); se simula antes de enviarse";
+  }
+
   /** Ensayo (no envía nada): simula el approve y la quema en Base, revisa ETH para gas en Arbitrum, que Iris responda, que la
    *  cuenta HL del bot se lea y que la guardia de Arbitrum deje pasar el depósito a Bridge2. */
   async rehearse(usd = 50) {
@@ -80,7 +103,7 @@ export class CctpLiveDeposit {
       try { await base.call({ from: this.me, ...approveTx(USDC.base, CCTP.messenger, amt) }); out.push("approve en Base simula"); } catch (e) { out.push(`approve NO simula: ${(e.shortMessage || e.message).slice(0, 60)}`); }
       const allow = BigInt(await base.call({ to: USDC.base, data: I.encodeFunctionData("allowance", [this.me, CCTP.messenger]) }));
       if (allow >= amt) { try { await base.call({ from: this.me, ...burnTx(this.me, amt) }); out.push("quema CCTP simula"); } catch (e) { out.push(`quema NO simula: ${(e.shortMessage || e.message).slice(0, 80)}`); } }
-      else out.push("quema: se simula al enviarse (falta el approve)");
+      else out.push(await this.simBurnOverride(base, amt));
       const eth = Number(ethers.formatEther(await arb.getBalance(this.me)));
       out.push(`ETH para gas en Arbitrum ${eth.toFixed(5)}${eth < 0.0002 ? " · FALTA GAS" : ""}`);
       const gw = new WithdrawGuard({ provider: arb, me: this.me });

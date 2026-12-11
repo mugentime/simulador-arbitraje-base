@@ -69,4 +69,13 @@ r = await d.deposit("bb7", dest, 50); assert.match(r.why, /rechazado/); assert.e
 r = await d.deposit("bb7", dest, 50); assert.equal(r.hold, true);
 // en ensayo nunca envía
 W = world(); ({ d } = mk(W.fund)); await d.init(); d.dry = true; r = await d.deposit("bb7", dest, 50); assert.equal(r.fatal, true); assert.equal(W.w.sent.length, 0);
+// ensayo sin approve: simula la quema con override del permiso (slot validado leyendo allowance con el mismo override)
+{
+  const { allowanceSlot } = M; const enc = (v) => ethers.AbiCoder.defaultAbiCoder().encode(["uint256"], [v]);
+  const mkP = (burnOk) => ({ send: async (m, [tx, , ov]) => { const d = ov?.[USDC.base]?.stateDiff ?? {}; const k = allowanceSlot(me, CCTP.messenger, 10);
+    if (tx.data.startsWith("0xdd62ed3e")) return enc(d[k] ? BigInt(d[k]) : 0n); if (!d[k]) throw new Error("ERC20: allowance"); if (!burnOk) throw new Error("execution reverted"); return "0x"; } });
+  const x = new CctpLiveDeposit({ executor: { wallet: { address: me } }, store: {}, diag: async () => {} });
+  assert.match(await x.simBurnOverride(mkP(true), 50_000_000n), /quema CCTP simula/);
+  assert.match(await x.simBurnOverride(mkP(false), 50_000_000n), /quema NO simula/);
+}
 console.log("OK cctp live", notes.length);
