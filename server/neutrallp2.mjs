@@ -371,6 +371,8 @@ export class NeutralLp2 {
     // 3) ganancia realizada: comisiones por cobrar ≥ umbral → cobra y re-apalanca
     else if (cfg.addUsd > 0 && r.inRange && r.feesUsd != null && Date.now() - (this.s.addAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
     else if (cfg.compoundUsd > 0 && r.inRange && r.feesUsd != null && r.feesUsd >= cfg.compoundUsd) await this.compound(r);
+    // envío a un live por la ruta barata ya empezado (quema hecha): sigue cada vuelta aunque la espejo esté fuera de rango
+    if (this.liveInFlight()) await this.addToPeer(this.addTarget, 0, this.cheap.s.cur.who).catch((e) => this.note(`depósito a ${this.cheap.s.cur?.who}: error ${(e.shortMessage || e.message || String(e)).slice(0, 160)}`));
     if (!this.revertChecked) { this.revertChecked = true; await this.checkRevertValue(r.pr).catch((e) => this.note(`chequeo Revert falló · ${(e.shortMessage || e.message).slice(0, 120)}`)); }
     if (!this.s.base && !this.baseTried) { this.baseTried = true; await this.computeBase().catch((e) => this.note(`base del inicio común falló · ${(e.shortMessage || e.message).slice(0, 300)}`)); }
   }
@@ -420,7 +422,10 @@ export class NeutralLp2 {
    *  misma NFT (USDC + flash → XLend → WETH + cbBTC → más liquidez → Revert presta el flash). Prueba el apalancamiento máximo
    *  (k = 1) y, si las saludes esperadas quedan bajo su piso o no simula, una fracción menor. */
   /** Depósito periódico: USDC de la wallet (más lo que haya quedado en el contrato de un intento anterior) → contrato → compound(). */
+  /** ¿Hay un envío a un live por la ruta barata a medio camino? Entonces no se pide fondeo ni se empieza otro: se sigue ese. */
+  liveInFlight() { const c = this.cheap?.s?.cur; return !!(c && c.step !== "parado" && process.env.LIVE_DEP_RELAY !== "1"); }
   async addCapital(r) {
+    if (this.liveInFlight()) return false; // lo avanza la vuelta (sin fondeo extra: la wallet ya no tiene lo quemado)
     const cfg = this.cfg, now = Date.now(), m = this.s.manager;
     if (now - (this.s.lastCompoundTry ?? 0) < cfg.compoundCooldownMin * 60_000) return false;
     if (!this.canCompound) { this.s.lastCompoundTry = now; if (now - (this.s.compoundNoteAt ?? 0) > 24 * 3600_000) { this.s.compoundNoteAt = now; await this.note(`depósito de $${cfg.addUsd}: este contrato es de la versión anterior y no puede agregar capital`); } return false; }

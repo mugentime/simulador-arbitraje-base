@@ -41,3 +41,17 @@ assert.equal(await n.addToPeer(50, 60, "bb7"), false);
 n.s = {}; n._lives = null;
 assert.equal(await n.addToPeer(50, 60, "bb7"), null); // sin fondeo activo: entra a la espejo con aviso
 console.log("ok test_deposit_lives");
+
+// envío a medio camino (quema hecha): addCapital no pide fondeo ni empieza otro; la vuelta lo sigue con addToPeer
+{
+  const n2 = Object.create(NeutralLp2.prototype);
+  let calls = [];
+  Object.assign(n2, { diag, store, cfg: { compoundCooldownMin: 10, addOwedMaxUsd: 100, addUsd: 50 }, s: {}, save: async () => {}, note: async (m) => notes.push(m) });
+  n2.cheap = { s: { cur: { who: "techo-lento", step: "atestacion" } }, deposit: async (who, dest, usd) => { calls.push([who, usd]); return { ok: false, why: "atestación de Circle pendiente" }; } };
+  n2._lives = () => ({ liveDest: () => "0x27a63a4ec632789190a44829013bc5A25887C7A1" });
+  assert.equal(n2.liveInFlight(), true);
+  assert.equal(await n2.addCapital({}), false); assert.equal(calls.length, 0);
+  assert.equal(await n2.addToPeer(n2.addTarget, 0, n2.cheap.s.cur.who), false); assert.deepEqual(calls[0], ["techo-lento", 0]);
+  n2.cheap.s.cur.step = "parado"; assert.equal(n2.liveInFlight(), false);
+  console.log("ok envío en curso");
+}
