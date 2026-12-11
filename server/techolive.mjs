@@ -31,7 +31,12 @@ const CFG = {
   usdPct: Number(E("TL_USD_PCT", "0")), // Jose 2026-12-10: el monto por operación crece (y baja) en proporción al valor de la cuenta
   maxLev: Number(E("TL_LEV", "3")),
   slip: Number(E("TL_SLIP", "0.01")),
-  maxAgeMin: Number(E("TL_MAX_AGE_MIN", "12")),
+  maxAgeMin: Number(E("TL_MAX_AGE_MIN", "12")), // señal "fresca": se copia como siempre
+  // Jose 2026-12-11: el paper a veces publica una señal un ciclo tarde (monedas sin operaciones en los primeros segundos de la vela de
+  // entrada: Hyperliquid aún no tiene esa vela) y el live la omitía por "17 min". Ahora una señal tardía se copia si el precio sigue
+  // cerca de la entrada del paper: no se ha comido más de TL_MAX_TP_USED del camino hacia el TP. Tope duro TL_MAX_LATE_MIN.
+  maxLateMin: Number(E("TL_MAX_LATE_MIN", "45")),
+  maxTpUsed: Number(E("TL_MAX_TP_USED", "0.25")),
   everyS: Math.max(5, Number(E("TL_EVERY_S", "15"))),
 };
 const log = (m) => console.log(`${new Date().toISOString().replace("T", " ").slice(0, 19)} ${m}`);
@@ -41,6 +46,15 @@ const r6 = (x) => Math.round(x * 1e6) / 1e6;
 /** Nocional por operación: TL_USD_PCT × valor de la cuenta, nunca menos de TL_USD (pura). */
 export function opUsd(account, cfg = CFG) {
   return cfg.usdPct > 0 && account > 0 ? Math.max(cfg.usd, Math.floor(account * cfg.usdPct * 100) / 100) : cfg.usd;
+}
+/** ¿Se copia una señal de `ageMin` minutos con el precio actual `px`? (pura) Corto: el precio no debe haber bajado de la entrada del
+ *  paper más de maxTpUsed × (entrada − TP). Fresca (≤ maxAgeMin) siempre pasa aquí; los límites de TP/SL se revisan aparte. */
+export function lateOk(ageMin, px, P, cfg = CFG) {
+  if (ageMin <= cfg.maxAgeMin) return { ok: true };
+  if (ageMin > cfg.maxLateMin) return { ok: false, why: `la señal del paper tiene ${ageMin.toFixed(0)} min (máximo ${cfg.maxLateMin})` };
+  const e = Number(P.entrada), tp = Number(P.tp), used = e > tp ? (e - px) / (e - tp) : 1;
+  if (used > cfg.maxTpUsed) return { ok: false, why: `señal tardía (${ageMin.toFixed(0)} min) y el precio ${px} ya recorrió ${(used * 100).toFixed(0)} % del camino al TP (máximo ${(cfg.maxTpUsed * 100).toFixed(0)} %)` };
+  return { ok: true, late: true, used };
 }
 /** Tamaño ≥ usd de nocional al precio tope (pura). */
 export function sizeFor(usd, px, szDec, slip) {
@@ -181,11 +195,13 @@ class Live {
           if (!(et >= CFG.startMs) || st.pos.has(coin)) continue;
           if (trades.some((t) => t.coin === coin && t.entrada_t >= et)) continue; // ya entró (y quizá ya salió) por esta señal
           const age = (now - et) / 60_000, key = `${coin}:${et}`;
-          if (age > CFG.maxAgeMin) { this.once(`old:${key}`, `LIVE OMITE ${coin}: la señal del paper tiene ${age.toFixed(0)} min (máximo ${CFG.maxAgeMin})`); continue; }
+          if (age > CFG.maxLateMin) { this.once(`old:${key}`, `LIVE OMITE ${coin}: la señal del paper tiene ${age.toFixed(0)} min (máximo ${CFG.maxLateMin})`); continue; }
           const m = this.meta.get(coin);
           if (!m || m.delisted) { this.once(`nm:${key}`, `LIVE OMITE ${coin}: no está en Hyperliquid`); continue; }
           const px = Number(st.mids[coin]), lev = Math.min(CFG.maxLev, m.maxLev);
           if (!(px > 0)) continue;
+          const lt = lateOk(age, px, P);
+          if (!lt.ok) { this.once(`late:${key}`, `LIVE OMITE ${coin}: ${lt.why}`); continue; }
           if (px >= P.sl || px <= P.tp) { this.once(`lv:${key}`, `LIVE OMITE ${coin}: el precio ${px} ya está fuera de TP ${r6(P.tp)} / SL ${r6(P.sl)}`); continue; }
           const usd = opUsd(st.account);
           const sz = sizeFor(usd, Math.min(px, Math.max(P.tp / (1 - CFG.slip), px * 0.9)), m.szDec, CFG.slip), need = (sz * px) / lev; // el TP (más abajo) también debe valer ≥ $10
@@ -198,7 +214,7 @@ class Live {
             const fsz = Number(f.filled.totalSz), fpx = Number(f.filled.avgPx);
             st.free -= (fsz * fpx) / lev;
             await this.protect(coin, fsz, P.tp, P.sl, []);
-            log(`LIVE ENTRADA ${coin} ${J({ senal_t: Number(P.senal_t), entrada_t: et, entrada_paper: P.entrada, entrada_live: fpx, desliz_pct: r6((P.entrada / fpx - 1) * 100), sz: fsz, nocional: r6(fsz * fpx), tp: r6(P.tp), sl: r6(P.sl), lev, retraso_s: Math.round((now - et) / 1000) })}`);
+            log(`LIVE ENTRADA ${coin} ${J({ senal_t: Number(P.senal_t), entrada_t: et, entrada_paper: P.entrada, entrada_live: fpx, desliz_pct: r6((P.entrada / fpx - 1) * 100), sz: fsz, nocional: r6(fsz * fpx), tp: r6(P.tp), sl: r6(P.sl), lev, retraso_s: Math.round((now - et) / 1000), ...(lt.late ? { tardia: true, camino_tp_usado_pct: r6(lt.used * 100) } : {}) })}`);
           } catch (e) { log(`LIVE ERROR entrada ${coin}: ${(e.message || String(e)).slice(0, 200)}`); }
         }
       }
