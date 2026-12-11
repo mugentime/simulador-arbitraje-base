@@ -1,0 +1,412 @@
+# live-bb7: Bollinger 5m 7 monedas en Hyperliquid con dinero real (Jose 2026-12-09).
+# Mismas reglas que paper-bb7 (congeladas 2026-12-08): media y σ poblacional de 100 cierres; señal cuando el cierre cruza
+# bajo media − 3.6σ → largo; TP = entrada × (1 + 9·σ/cierre) límite post-only; salida a las 12 h; "liquidación" propia al
+# nivel del paper (−(20 % − mantenimiento)); máximo 10 lotes abiertos en total.
+# Cuenta APARTE de la del bot principal (que tiene el corto de ETH de la beefy-op): la llave se genera aquí la primera vez,
+# se guarda en /data/key_bb7.json y nunca se imprime. Sin fondos no opera.
+# Variables: NOTIONAL_USD (15), LEVERAGE (5), MAX_OPEN (10), LIVE_ENTRIES (1 = abre; 0 = solo gestiona salidas),
+# CLOSE_ALL (1 = cierra todo y no abre), MIN_EQUITY_USD (25: debajo no abre nuevas).
+import os, json, time, math, threading, statistics, traceback
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from eth_account import Account
+from hyperliquid.info import Info
+from hyperliquid.exchange import Exchange
+from hyperliquid.utils import constants
+
+DATA = os.environ.get("DATA_DIR", "/data")
+COINS = ["ARB", "BTC", "ETH", "SOL", "DOGE", "WIF", "OP"]
+N, K, TPM, HOLD_MS = 100, 3.6, 9.0, 12 * 3600_000
+NOTIONAL = float(os.environ.get("NOTIONAL_USD", "15"))  # con NOTIONAL_PCT > 0 es el mínimo por operación
+NOTIONAL_PCT = float(os.environ.get("NOTIONAL_PCT", "0"))  # Jose 2026-12-11: monto por operación proporcional a la cuenta (como TECHO LENTO)
+LEV = int(os.environ.get("LEVERAGE", "5"))
+MAX_OPEN = int(os.environ.get("MAX_OPEN", "10"))
+MIN_EQ = float(os.environ.get("MIN_EQUITY_USD", "25"))
+ENTRIES = os.environ.get("LIVE_ENTRIES", "1") == "1"
+CLOSE_ALL = os.environ.get("CLOSE_ALL", "0") == "1"
+FEE_T, FEE_M = 0.00045, 0.00015
+STATE_F, KEY_F = f"{DATA}/state_live_bb7.json", f"{DATA}/key_bb7.json"
+
+
+def op_usd(eq):
+    """Nocional por operación: NOTIONAL_PCT × valor de la cuenta, nunca menos de NOTIONAL_USD."""
+    if NOTIONAL_PCT > 0 and eq and eq > 0:
+        return max(NOTIONAL, math.floor(eq * NOTIONAL_PCT * 100) / 100)
+    return NOTIONAL
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), *a, flush=True)
+
+
+def mx(ms):
+    return time.strftime("%Y-%m-%d %H:%M MX", time.gmtime(ms / 1000 - 6 * 3600))
+
+
+# ---------- llave propia ----------
+os.makedirs(DATA, exist_ok=True)
+if os.path.exists(KEY_F):
+    acct = Account.from_key(json.load(open(KEY_F))["k"])
+else:
+    acct = Account.create()
+    with open(KEY_F + ".tmp", "w") as f:
+        json.dump({"k": acct.key.hex(), "address": acct.address, "creada": int(time.time() * 1000)}, f)
+    os.chmod(KEY_F + ".tmp", 0o600)
+    os.replace(KEY_F + ".tmp", KEY_F)
+ME = acct.address
+
+info = Info(constants.MAINNET_API_URL, skip_ws=True)
+ex = None  # Exchange se crea cuando la cuenta existe (el constructor consulta metadatos)
+meta = {u["name"]: u for u in info.meta()["universe"] if u["name"] in COINS}
+SZD = {c: meta[c]["szDecimals"] for c in COINS}
+MAXLEV = {c: meta[c]["maxLeverage"] for c in COINS}
+
+st = {"lots": [], "trades": [], "omitidas": 0, "senales": 0, "senales_moneda": {}, "last_candle": {}, "capital_base": None,
+      "fondeada_t": None, "lev_ok": [], "max_abiertas": 0, "peor_caida_usd": 0.0, "pico_usd": None, "errores": 0}
+if os.path.exists(STATE_F):
+    st.update(json.load(open(STATE_F)))
+
+
+def save():
+    with open(STATE_F + ".tmp", "w") as f:
+        json.dump(st, f)
+    os.replace(STATE_F + ".tmp", STATE_F)
+
+
+def retry(fn, *a, tries=4, **k):
+    for i in range(tries):
+        try:
+            return fn(*a, **k)
+        except Exception as e:
+            msg = str(e)
+            if i == tries - 1:
+                raise
+            time.sleep(3 * (i + 1) if "429" not in msg else 10 * (i + 1))
+
+
+def round_px(px, c):
+    px = float(f"{px:.5g}")
+    return round(px, max(0, 6 - SZD[c]))
+
+
+def round_sz_up(sz, c):
+    q = 10 ** SZD[c]
+    return math.ceil(sz * q - 1e-9) / q
+
+
+# ---------- cuenta ----------
+def account():
+    """Valor de la cuenta (USD), margen libre aproximado, posiciones por moneda."""
+    cs = retry(info.user_state, ME)
+    spot = retry(info.spot_user_state, ME)
+    usdc = next((b for b in spot.get("balances", []) if b["coin"] == "USDC"), None)
+    try:
+        mode = retry(info.post, "/info", {"type": "userAbstraction", "user": ME})
+    except Exception:
+        mode = None
+    perp_val = float(cs["marginSummary"]["accountValue"])
+    used = float(cs["marginSummary"]["totalMarginUsed"])
+    if mode in ("unifiedAccount", "portfolioMargin") and usdc:
+        eq = float(usdc["total"])  # el spot ya trae el PnL abierto
+    else:
+        eq = perp_val + (float(usdc["total"]) - float(usdc["hold"]) if usdc else 0.0)
+    pos = {p["position"]["coin"]: float(p["position"]["szi"]) for p in cs["assetPositions"]}
+    upnl = sum(float(p["position"]["unrealizedPnl"]) for p in cs["assetPositions"])
+    return {"equity": eq, "used": used, "free": eq - used, "pos": pos, "upnl": upnl, "mode": mode}
+
+
+def exchange():
+    global ex
+    if ex is None:
+        ex = Exchange(acct, constants.MAINNET_API_URL, account_address=ME)
+    return ex
+
+
+def filled(resp):
+    try:
+        s = resp["response"]["data"]["statuses"][0]
+    except Exception:
+        raise RuntimeError(f"respuesta rara {json.dumps(resp)[:200]}")
+    if "filled" in s:
+        return float(s["filled"]["totalSz"]), float(s["filled"]["avgPx"]), s["filled"]["oid"]
+    if "resting" in s:
+        return 0.0, None, s["resting"]["oid"]
+    raise RuntimeError(f"orden rechazada {json.dumps(s)[:200]}")
+
+
+# ---------- señales ----------
+def candles(c, n_needed=N + 3):
+    now = int(time.time() * 1000)
+    d = retry(info.candles_snapshot, c, "5m", now - (n_needed + 2) * 300_000, now)
+    return [x for x in d if x["T"] < now]
+
+
+def signal(cs):
+    cl = [float(x["c"]) for x in cs]
+    if len(cl) < N + 1:
+        return None
+    def band(i):
+        w = cl[i - N + 1:i + 1]
+        m = sum(w) / N
+        s = statistics.pstdev(w)
+        return m - K * s, m, s
+    b1, m1, s1 = band(len(cl) - 1)
+    b0, _, _ = band(len(cl) - 2)
+    last = cs[-1]
+    hit = cl[-1] < b1 and cl[-2] >= b0
+    return {"t": last["t"], "T": last["T"], "c": cl[-1], "b": b1, "m": m1, "sig_pct": s1 / cl[-1], "hit": hit}
+
+
+# ---------- operaciones ----------
+def open_lot(c, sg, acc):
+    E = exchange()
+    if c not in st["lev_ok"]:
+        lev = min(LEV, MAXLEV[c])
+        r = E.update_leverage(lev, c, True)
+        if r.get("status") != "ok":
+            raise RuntimeError(f"apalancamiento {c}: {r}")
+        st["lev_ok"].append(c)
+    mid = float(retry(info.all_mids)[c])
+    sz = round_sz_up(max(op_usd(acc["equity"]), 11.0) / mid, c)
+    fsz, px, _ = filled(E.market_open(c, True, sz, None, 0.01))
+    if fsz <= 0:
+        raise RuntimeError(f"entrada {c} sin ejecutar")
+    tp = px * (1 + TPM * sg["sig_pct"])
+    liq = px * (1 - (1 / LEV - 1 / (2 * MAXLEV[c])))
+    lot = {"moneda": c, "senal_t": sg["t"], "entrada_t": int(time.time() * 1000), "entrada": px, "sz": fsz, "sig_pct": sg["sig_pct"],
+           "tp": tp, "liq": liq, "vence_t": sg["T"] + 1 + HOLD_MS, "tp_oid": None, "tp_hecho": 0.0}
+    st["lots"].append(lot)
+    save()
+    place_tp(lot)
+    log(f"ENTRADA {c} {mx(lot['entrada_t'])} @ {px} sz {fsz} (${fsz*px:.2f}) TP {tp:.6g} (+{(tp/px-1)*100:.2f}%) liq {liq:.6g} "
+        f"vence {mx(lot['vence_t'])} abiertas {len(st['lots'])} LIVE")
+
+
+def place_tp(lot):
+    E = exchange()
+    c, rem = lot["moneda"], round(lot["sz"] - lot["tp_hecho"], SZD[lot["moneda"]])
+    if rem <= 0:
+        return
+    px = round_px(lot["tp"], c)
+    r = E.order(c, False, rem, px, {"limit": {"tif": "Alo"}}, reduce_only=True)
+    try:
+        _, _, oid = filled(r)
+    except RuntimeError:
+        r = E.order(c, False, rem, px, {"limit": {"tif": "Gtc"}}, reduce_only=True)
+        _, _, oid = filled(r)
+    lot["tp_oid"] = oid
+    save()
+
+
+def tp_status(lot):
+    """Cantidad llenada del TP y si la orden sigue viva."""
+    q = retry(info.query_order_by_oid, ME, lot["tp_oid"])
+    o = q.get("order", {})
+    status = o.get("status")
+    od = o.get("order", {})
+    orig, left = float(od.get("origSz", lot["sz"])), float(od.get("sz", 0))
+    return status, orig - left if status != "filled" else orig
+
+
+def finish(lot, motivo, exit_px_time, sz_time):
+    tp_sz = lot["tp_hecho"]
+    e = lot["entrada"]
+    gross = tp_sz * (lot["tp"] - e) + sz_time * ((exit_px_time or e) - e)
+    fees = lot["sz"] * e * FEE_T + tp_sz * lot["tp"] * FEE_M + sz_time * (exit_px_time or e) * FEE_T
+    pnl = gross - fees
+    salida = lot["tp"] if sz_time == 0 else exit_px_time
+    tr = {**lot, "salida_t": int(time.time() * 1000), "salida": salida, "motivo": motivo,
+          "neto_pct": round(pnl / (lot["sz"] * e) * 100, 3), "pnl_usd": round(pnl, 4)}
+    st["trades"].append(tr)
+    st["lots"] = [x for x in st["lots"] if x is not lot]
+    save()
+    log(f"CIERRE {lot['moneda']} entrada {mx(lot['entrada_t'])} @ {e} salida {mx(tr['salida_t'])} @ {salida:.6g} {motivo} "
+        f"neto {tr['neto_pct']}% pnl ${pnl:.2f} (comisiones estimadas) TRADE {json.dumps(tr)}")
+
+
+def close_lot(lot, motivo):
+    E = exchange()
+    c = lot["moneda"]
+    if lot["tp_oid"]:
+        try:
+            E.cancel(c, lot["tp_oid"])
+        except Exception:
+            pass
+        status, done = tp_status(lot)
+        lot["tp_hecho"] = done
+    rem = round(lot["sz"] - lot["tp_hecho"], SZD[c])
+    px = None
+    if rem > 0:
+        sz, px, _ = filled(E.market_close(c, rem, None, 0.02))
+        if sz + 1e-12 < rem:
+            log(f"ERROR cierre parcial {c}: {sz} de {rem}")
+    finish(lot, motivo if rem > 0 else "tp", px, rem)
+
+
+def manage(acc, mids):
+    now = int(time.time() * 1000)
+    for lot in list(st["lots"]):
+        c = lot["moneda"]
+        try:
+            if CLOSE_ALL:
+                close_lot(lot, "manual")
+                continue
+            if lot["tp_oid"]:
+                status, done = tp_status(lot)
+                lot["tp_hecho"] = done
+                if status == "filled":
+                    finish(lot, "tp", None, 0)
+                    continue
+                if status in ("canceled", "rejected", "marginCanceled", "reduceOnlyCanceled") and now < lot["vence_t"]:
+                    log(f"ERROR TP {c} quedó '{status}', se vuelve a poner")
+                    place_tp(lot)
+            else:
+                place_tp(lot)
+            m = float(mids.get(c, 0) or 0)
+            if m and m <= lot["liq"]:
+                close_lot(lot, "liq")
+            elif now >= lot["vence_t"]:
+                close_lot(lot, "tiempo")
+        except Exception as e:
+            st["errores"] += 1
+            log(f"ERROR gestionando {c}: {e}")
+
+
+def check_book(acc):
+    want = {}
+    for lot in st["lots"]:
+        want[lot["moneda"]] = want.get(lot["moneda"], 0) + lot["sz"] - lot["tp_hecho"]
+    for c in set(want) | {k for k, v in acc["pos"].items() if v}:
+        have, w = acc["pos"].get(c, 0.0), want.get(c, 0.0)
+        if abs(have - w) > 10 ** -SZD.get(c, 0) * 1.5:
+            log(f"ERROR DESCUADRE {c}: bot {w} vs Hyperliquid {have}")
+
+
+def summary(acc=None):
+    tr = st["trades"]
+    pnl = sum(t["pnl_usd"] for t in tr)
+    gan = sum(1 for t in tr if t["pnl_usd"] > 0)
+    base = st["capital_base"]
+    days = (time.time() * 1000 - st["fondeada_t"]) / 86400_000 if st["fondeada_t"] else 0
+    pm = {}
+    for t in tr:
+        d = pm.setdefault(t["moneda"], {"ops": 0, "pnl_usd": 0.0})
+        d["ops"] += 1
+        d["pnl_usd"] = round(d["pnl_usd"] + t["pnl_usd"], 4)
+    eq = acc["equity"] if acc else None
+    tam = f"{NOTIONAL_PCT*100:.3f} % de la cuenta (mín. ${NOTIONAL:.0f})" if NOTIONAL_PCT > 0 else f"${NOTIONAL:.0f}"
+    return {"estrategia": f"LIVE Bollinger 5m 7 monedas · n{N} σ{K} · TP {TPM}σ · 12 h · {tam} a {LEV}x · máx {MAX_OPEN}",
+            "usd_por_operacion": op_usd(eq) if eq is not None else None,
+            "cuenta": ME, "ahora": int(time.time() * 1000), "fondeada_mx": mx(st["fondeada_t"]) if st["fondeada_t"] else None,
+            "dias": round(days, 2), "capital_inicial_usd": base, "valor_cuenta_usd": round(eq, 4) if eq is not None else None,
+            "cambio_cuenta_usd": round(eq - base, 4) if (eq is not None and base) else None,
+            "pct_dia_cuenta": round((eq - base) / base * 100 / days, 3) if (eq is not None and base and days > 0.01) else None,
+            "senales": st["senales"], "senales_moneda": st["senales_moneda"], "operaciones": len(tr),
+            "aciertos_pct": round(gan / len(tr) * 100, 1) if tr else None,
+            "tp": sum(t["motivo"] == "tp" for t in tr), "tiempo": sum(t["motivo"] == "tiempo" for t in tr),
+            "liquidaciones": sum(t["motivo"] == "liq" for t in tr), "pnl_cerrado_estimado_usd": round(pnl, 4),
+            "pnl_abierto_usd": round(acc["upnl"], 4) if acc else None, "peor_caida_usd": round(st["peor_caida_usd"], 4),
+            "abiertas": len(st["lots"]), "max_abiertas": st["max_abiertas"], "omitidas": st["omitidas"], "por_moneda": pm,
+            "posiciones": st["lots"], "entradas_activas": ENTRIES and not CLOSE_ALL, "errores": st["errores"]}
+
+
+LAST = {"s": {}}
+
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/trades.csv"):
+            cols = ["moneda", "entrada_t", "entrada", "sz", "tp", "salida_t", "salida", "motivo", "neto_pct", "pnl_usd"]
+            body = ",".join(cols) + "\n" + "".join(",".join(str(t.get(k, "")) for k in cols) + "\n" for t in st["trades"])
+            ct = "text/csv"
+        else:
+            body, ct = json.dumps(LAST["s"], indent=1), "application/json"
+        b = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", ct)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def log_message(self, *a):
+        pass
+
+
+threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), H).serve_forever(), daemon=True).start()
+
+log(f"ARRANQUE live-bb7 cuenta {ME} · ${NOTIONAL}{f' mín · {NOTIONAL_PCT*100:.3f} % de la cuenta' if NOTIONAL_PCT > 0 else ''} a {LEV}x · máx {MAX_OPEN} · entradas {'sí' if ENTRIES and not CLOSE_ALL else 'NO'} · lotes guardados {len(st['lots'])}")
+
+last_sum, last_wait = 0, 0
+while True:
+    try:
+        acc = account()
+        eq = acc["equity"]
+        if st["capital_base"] is None:
+            if eq >= 5:
+                st["capital_base"], st["fondeada_t"] = round(eq, 4), int(time.time() * 1000)
+                save()
+                log(f"FONDEADA cuenta {ME} con ${eq:.2f}")
+            elif time.time() - last_wait > 3600:
+                last_wait = time.time()
+                log(f"ESPERANDO FONDOS en {ME} (valor ${eq:.2f}); sin fondos no opera")
+        if st["capital_base"]:
+            st["pico_usd"] = max(st["pico_usd"] or eq, eq)
+            st["peor_caida_usd"] = min(st["peor_caida_usd"], eq - st["pico_usd"])
+        mids = retry(info.all_mids)
+        manage(acc, mids)
+
+        # señales: una vez por vela, ~8 s después del cierre
+        now = int(time.time() * 1000)
+        for c in COINS:
+            if now < st["last_candle"].get(c, 0) + 600_000 + 8_000:
+                continue
+            cs = candles(c)
+            time.sleep(0.5)
+            sg = signal(cs)
+            if not sg or sg["t"] <= st["last_candle"].get(c, 0):
+                continue
+            st["last_candle"][c] = sg["t"]
+            if not sg["hit"]:
+                continue
+            st["senales"] += 1
+            st["senales_moneda"][c] = st["senales_moneda"].get(c, 0) + 1
+            log(f"SENAL {c} vela {mx(sg['t'])} cierre {sg['c']} banda {sg['b']:.6g} media {sg['m']:.6g} sigma% {sg['sig_pct']*100:.3f}")
+            late = now - sg["T"]
+            why = None
+            if late > 240_000:
+                why = f"vela vieja ({late/1000:.0f} s tras el cierre)"
+            elif CLOSE_ALL or not ENTRIES:
+                why = "entradas apagadas"
+            elif not st["capital_base"]:
+                why = "cuenta sin fondos"
+            elif len(st["lots"]) >= MAX_OPEN:
+                why = f"{MAX_OPEN} abiertas"
+            elif eq < MIN_EQ:
+                why = f"valor de la cuenta ${eq:.2f} < ${MIN_EQ:.0f}"
+            elif acc["free"] < op_usd(eq) / LEV * 1.2:
+                why = f"margen libre ${acc['free']:.2f} insuficiente"
+            if why:
+                st["omitidas"] += 1
+                log(f"OMITIDA {c} vela {mx(sg['t'])}: {why}")
+                save()
+                continue
+            try:
+                open_lot(c, sg, acc)
+                acc = account()
+            except Exception as e:
+                st["errores"] += 1
+                log(f"ERROR entrada {c}: {e}")
+        st["max_abiertas"] = max(st["max_abiertas"], len(st["lots"]))
+        save()
+        if (st["lots"] or st["capital_base"]) and time.time() - last_sum > 3500:
+            check_book(acc)
+        LAST["s"] = summary(acc)
+        if time.time() - last_sum > 3600:
+            last_sum = time.time()
+            log("RESUMEN " + json.dumps(LAST["s"], ensure_ascii=False))
+        if os.environ.get("TEST_ONCE"):
+            break
+    except Exception as e:
+        st["errores"] += 1
+        log(f"ERROR ciclo: {e} {traceback.format_exc()[-400:]}")
+        time.sleep(20)
+    time.sleep(30)
