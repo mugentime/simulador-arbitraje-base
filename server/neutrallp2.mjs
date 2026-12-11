@@ -501,6 +501,12 @@ export class NeutralLp2 {
   /** Destino live de perpetuos como "par" del depósito: manda el USDC de la wallet por Relay a su cuenta de Hyperliquid. */
   livePeer(who) {
     const lf = this.lives;
+    // ruta barata (Jose 2026-12-10: Relay cobra ~$1.23 fijos por envío, "es demasiado"): CCTP de Circle a Arbitrum + Bridge2 + usdSend
+    if (this.cheap && process.env.LIVE_DEP_RELAY !== "1") {
+      const dest = lf?.liveDest?.(who);
+      if (!dest) return { depositFromWallet: async () => ({ ok: false, why: `no sé la cuenta de Hyperliquid de ${who} (falta FUND_LIVES en el worker)`, fatal: true }) };
+      return { depositFromWallet: async (usd) => { const r = await this.cheap.deposit(who, dest, usd); return r.hold ? { ...r, sent: true, fatal: true } : r; } };
+    }
     if (!lf?.depositToLive) return { depositFromWallet: async () => ({ ok: false, why: "el fondeo de lives no está activo (falta FUND_LIVES en el worker)", fatal: true }) };
     return { depositFromWallet: (usd) => lf.depositToLive(who, usd) };
   }

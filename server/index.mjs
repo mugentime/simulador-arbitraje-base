@@ -21,6 +21,7 @@ import { NeutralLp3 } from "./neutrallp3.mjs";
 import { SpcxLp, SpcxFund } from "./spcxlp.mjs";
 import { BeefyHedge } from "./beefyhedge.mjs";
 import { LiveFund } from "./livefund.mjs";
+import { CctpLiveDeposit } from "./cctphl.mjs";
 import { beefyWallet, beefyWalletLine, walletBalances, walletBalancesLine } from "./beefywallet.mjs";
 import { beefyDashboard, beefyDashLine, carryDash } from "./beefydash.mjs";
 import { dcaCostReport } from "./dcacost.mjs";
@@ -406,9 +407,12 @@ async function ensureNeutralLp2(exec, p) {
     if (!process.env.NLP2_OPEN && !(await store.get("nlp2"))?.tokenId) return;
     neutralLp2 = new NeutralLp2({ executor: exec, provider: p, store, diag, peer: neutralLp, arcadia: () => neutralLp3, beefy: () => beefyHedge, lives: () => liveFund }); await neutralLp2.init();
     neutralLp2.fund = new MirrorFund({ executor: exec, provider: p, store, diag, strategy: () => strategy }); await neutralLp2.fund.init();
+    // depósito del día a los live de Hyperliquid por la ruta barata (cctphl.mjs); al arrancar, un ensayo que no envía nada
+    neutralLp2.cheap = new CctpLiveDeposit({ executor: exec, store, diag, fund: () => neutralLp2.fund }); await neutralLp2.cheap.init();
+    setTimeout(() => neutralLp2.cheap.rehearse(Number(process.env.NLP2_ADD_USD ?? 50) || 50).catch(() => {}), 90_000);
     neutralLp2.start();
     await diag(`lp-neutral2: activo · ${neutralLp2.s.tokenId ? `vigila #${neutralLp2.s.tokenId}` : `apertura ${neutralLp2.cfg.tag} ($${neutralLp2.cfg.usd})`} · cada ${neutralLp2.cfg.everyS} s · XLend ${neutralLp2.cfg.a} / Revert ${neutralLp2.cfg.r} · disparadores Revert ${neutralLp2.cfg.revertTrigger} XLend ${neutralLp2.cfg.xlendTrigger} emergencia ${neutralLp2.cfg.emergency}`);
-  } else { neutralLp2.x = exec; neutralLp2.provider = p; neutralLp2.peer = neutralLp; if (neutralLp2.fund) { neutralLp2.fund.x = exec; neutralLp2.fund.provider = p; } }
+  } else { neutralLp2.x = exec; neutralLp2.provider = p; neutralLp2.peer = neutralLp; if (neutralLp2.fund) { neutralLp2.fund.x = exec; neutralLp2.fund.provider = p; } if (neutralLp2.cheap) neutralLp2.cheap.x = exec; }
 }
 async function ensureRevertLoan(exec, p) {
   if (CHAIN_CFG.key !== "base" || process.env.RVL_LOAN === "0") return;

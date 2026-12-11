@@ -27,7 +27,8 @@ const CFG = {
   stop: E("TL_STOP", "0") === "1",
   paper: E("TL_PAPER_URL", "https://paper-techo-lento-production.up.railway.app"),
   startMs: Number(E("TL_START_MS", "0")),
-  usd: Number(E("TL_USD", "10")),
+  usd: Number(E("TL_USD", "10")), // con TL_USD_PCT > 0 es el mínimo por operación (Hyperliquid pide $10)
+  usdPct: Number(E("TL_USD_PCT", "0")), // Jose 2026-12-10: el monto por operación crece (y baja) en proporción al valor de la cuenta
   maxLev: Number(E("TL_LEV", "3")),
   slip: Number(E("TL_SLIP", "0.01")),
   maxAgeMin: Number(E("TL_MAX_AGE_MIN", "12")),
@@ -37,6 +38,10 @@ const log = (m) => console.log(`${new Date().toISOString().replace("T", " ").sli
 const J = (o) => JSON.stringify(o);
 const r6 = (x) => Math.round(x * 1e6) / 1e6;
 
+/** Nocional por operación: TL_USD_PCT × valor de la cuenta, nunca menos de TL_USD (pura). */
+export function opUsd(account, cfg = CFG) {
+  return cfg.usdPct > 0 && account > 0 ? Math.max(cfg.usd, Math.floor(account * cfg.usdPct * 100) / 100) : cfg.usd;
+}
 /** Tamaño ≥ usd de nocional al precio tope (pura). */
 export function sizeFor(usd, px, szDec, slip) {
   const q = 10 ** szDec, limitPx = px * (1 - slip);
@@ -182,7 +187,8 @@ class Live {
           const px = Number(st.mids[coin]), lev = Math.min(CFG.maxLev, m.maxLev);
           if (!(px > 0)) continue;
           if (px >= P.sl || px <= P.tp) { this.once(`lv:${key}`, `LIVE OMITE ${coin}: el precio ${px} ya está fuera de TP ${r6(P.tp)} / SL ${r6(P.sl)}`); continue; }
-          const sz = sizeFor(CFG.usd, Math.min(px, Math.max(P.tp / (1 - CFG.slip), px * 0.9)), m.szDec, CFG.slip), need = (sz * px) / lev; // el TP (más abajo) también debe valer ≥ $10
+          const usd = opUsd(st.account);
+          const sz = sizeFor(usd, Math.min(px, Math.max(P.tp / (1 - CFG.slip), px * 0.9)), m.szDec, CFG.slip), need = (sz * px) / lev; // el TP (más abajo) también debe valer ≥ $10
           if (st.free < need * 1.02 + 0.5) { this.once(`mg:${key}`, `LIVE OMITE ${coin}: sin margen (libre $${st.free.toFixed(2)}, hace falta $${need.toFixed(2)})`); continue; }
           if (!CFG.live) { this.once(`sim:${key}`, `LIVE (simulado) ENTRARÍA ${coin} corto ${sz} a ~${px} · TP ${r6(P.tp)} SL ${r6(P.sl)} · ${lev}x aislado`); continue; }
           try {
@@ -224,7 +230,7 @@ class Live {
     let upnl = 0; for (const p of st.pos.values()) upnl += p.upnl;
     this.maxOpen = Math.max(this.maxOpen ?? 0, st.pos.size); this.maxUsed = Math.max(this.maxUsed ?? 0, st.used);
     const s = {
-      estrategia: "LIVE TECHO LENTO v2 (copia las señales del paper; margen aislado, $10 por operación)", live: CFG.live, stop: CFG.stop, wallet: this.me,
+      estrategia: `LIVE TECHO LENTO v2 (copia las señales del paper; margen aislado, ${CFG.usdPct > 0 ? `${r6(CFG.usdPct * 100)} % de la cuenta por operación (mín. $${CFG.usd})` : `$${CFG.usd} por operación`})`, usd_por_operacion: r6(opUsd(st.account)), live: CFG.live, stop: CFG.stop, wallet: this.me,
       inicio: CFG.startMs, ahora: Date.now(), operaciones: rows.length, aciertos_pct: rows.length ? r6((wins / rows.length) * 100) : 0,
       neto_promedio_pct: rows.length ? r6(rows.reduce((a, r) => a + r.neto_pct, 0) / rows.length) : 0, pnl_usd: r6(pnl), funding_usd: r6(funding),
       liquidaciones: rows.filter((r) => r.motivo === "liquidacion").length, abiertas: st.pos.size, max_abiertas: this.maxOpen, margen_usado_usd: r6(st.used), margen_max_usd: r6(this.maxUsed),
