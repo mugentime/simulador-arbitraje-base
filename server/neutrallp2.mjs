@@ -532,7 +532,8 @@ export class NeutralLp2 {
       return true;
     }
     if (res.ok) {
-      this.s.addAt = Date.now();
+      // un envío retomado (el depósito de un día anterior que quedó parado) no reinicia el calendario del depósito del día
+      if (!res.rescued) this.s.addAt = Date.now();
       const kN = who === "arcadia" ? "routed3" : who === "beefy-op" ? "routedOp" : live ? `routedL_${who}` : "routed", kU = who === "arcadia" ? "routedUsd3" : who === "beefy-op" ? "routedUsdOp" : live ? `routedUsdL_${who}` : "routedUsd";
       this.s[kN] = (this.s[kN] ?? 0) + 1; this.s[kU] = (this.s[kU] ?? 0) + res.usd;
       const short = target - res.usd;

@@ -3,7 +3,10 @@
 //   1) Base: USDC → CCTP v2 de Circle, transferencia estándar (sin comisión de Circle, ~15–20 min) → la misma wallet en Arbitrum.
 //   2) Circle firma el mensaje (atestación, API Iris) → Arbitrum: receiveMessage acuña el USDC en la wallet.
 //   3) Arbitrum: USDC → Bridge2 de Hyperliquid (depósito oficial; acredita a quien lo manda: la cuenta HL del bot, ~1 min).
-//   4) Hyperliquid: usdSend del monto exacto de la cuenta del bot a la cuenta del live (TECHO LENTO o bb7).
+//   4) Hyperliquid: envío del monto exacto de la cuenta del bot a la cuenta del live (TECHO LENTO o bb7). Cuenta estándar: usdSend.
+//      Cuenta unificada / portfolio margin (la del bot, que también lleva el corto de la beefy-op): usdSend está prohibido
+//      ("Action disabled when unified account is active", 11 dic 20:02) y el saldo vive en el USDC spot, así que se manda con
+//      sendAsset desde "spot" al saldo que el live usa: su perp principal ("") si su cuenta es estándar, su spot si es unificada.
 // Costo esperado: solo gas (Base + 2 tx en Arbitrum) = centavos. Cada paso queda guardado (clave "livedep") y NUNCA se repite a
 // ciegas: si un envío queda sin recibo o la respuesta es ambigua, se detiene ("parado") y avisa para revisar a mano.
 // LIVE_DEP_DRY=1 (por omisión) = al arrancar solo ensaya la ruta (simula, revisa gas en Arbitrum, Iris y la cuenta HL); el envío
@@ -53,6 +56,15 @@ export function parseIris(j) {
 export function findHlDeposit(updates, usd, t0) {
   return (updates ?? []).find((u) => u?.delta?.type === "deposit" && Number(u.time) >= t0 - 60_000 && Math.abs(Number(u.delta.usdc) - usd) <= 0.011) ?? null;
 }
+const UNIFIED = (m) => m === "unifiedAccount" || m === "portfolioMargin";
+/** Cómo mandar `usd` de la cuenta HL del bot a `dest` según el modo de cada cuenta (pura). */
+export function hlSendPlan(meMode, destMode, dest, usd, usdcToken) {
+  const amount = usd.toFixed(2);
+  if (!UNIFIED(meMode)) return { how: "usdSend", args: { destination: dest, amount } };
+  return { how: "sendAsset", args: { destination: dest, sourceDex: "spot", destinationDex: UNIFIED(destMode) ? "spot" : "", token: usdcToken, amount } };
+}
+/** Rechazo explícito de Hyperliquid (no se movió nada): se puede reintentar sin riesgo (pura). */
+export const hlRejected = (m) => /insufficient|must|invalid|disabled|not allowed|unified account/i.test(m ?? "");
 const amb = (e) => !/revertida|no simula|insufficient|execution reverted|CALL_EXCEPTION|estimateGas/i.test(e?.shortMessage || e?.message || ""); // ambiguo = pudo haber salido
 
 export class CctpLiveDeposit {
@@ -63,7 +75,18 @@ export class CctpLiveDeposit {
   }
   get me() { return this.x?.wallet?.address; }
   get f() { return typeof this.fund === "function" ? this.fund() : this.fund; }
-  async init() { this.s = (await this.store.get("livedep")) ?? { cur: null, done: [] }; return this; }
+  async init() {
+    this.s = (await this.store.get("livedep")) ?? { cur: null, done: [] };
+    // rescate (11 dic): un envío parado en el último paso porque Hyperliquid RECHAZÓ el usdSend (cuenta unificada) no movió nada:
+    // el USDC sigue en la cuenta del bot, así que se retoma en "enviar" con el método que corresponde (sendAsset desde spot)
+    const c = this.s.cur;
+    if (c?.step === "parado" && /usdSend/.test(c.stopAt ?? "") && hlRejected(c.why) && c.b2Tx) {
+      await this.note(`${c.who}: se retoma el envío de $${c.usd.toFixed(2)} parado en "${c.stopAt}" (Hyperliquid lo rechazó, no se movió nada: ${c.why.slice(0, 80)}) · ahora con el método de la cuenta unificada`);
+      Object.assign(c, { step: "enviar", resumed: true, why: null, rejects: 0 });
+      await this.save();
+    }
+    return this;
+  }
   async save() { await this.store.set("livedep", this.s); }
   note(m) { return this.diag(`depósito-live: ${m}`); }
   hl() {
@@ -72,6 +95,17 @@ export class CctpLiveDeposit {
       this._hl = { info: new InfoClient({ transport: t }), ex: new ExchangeClient({ transport: t, wallet: new ethers.Wallet(process.env.PRIVATE_KEY) }) };
     }
     return this._hl;
+  }
+  /** Modo de cuenta de Hyperliquid de `user` ("unifiedAccount", "portfolioMargin", "disabled", "default"…); null si no se pudo leer. */
+  async hlMode(user) { try { const j = await this.hl().info.userAbstraction({ user }); return typeof j === "string" ? j : null; } catch { return null; } }
+  async usdcToken() {
+    if (!this._usdcTok) { const sm = await this.hl().info.spotMeta(); const u = sm.tokens.find((x) => x.name === "USDC"); if (!u) throw new Error("spotMeta sin USDC"); this._usdcTok = `${u.name}:${u.tokenId}`; }
+    return this._usdcTok;
+  }
+  /** Saldo de la cuenta HL del bot: en cuenta unificada es el USDC spot total; en estándar, el valor del perp principal. */
+  async hlValue(mode) {
+    if (UNIFIED(mode)) { const sp = await this.hl().info.spotClearinghouseState({ user: this.me }); return Number(sp.balances.find((b) => b.coin === "USDC")?.total ?? 0); }
+    return Number((await this.hl().info.clearinghouseState({ user: this.me })).marginSummary.accountValue);
   }
   async bal(chain, token) { const { p } = this.f.chain(chain); return BigInt(await p.call({ to: token, data: I.encodeFunctionData("balanceOf", [this.me]) })); }
 
@@ -110,9 +144,10 @@ export class CctpLiveDeposit {
       { try { await gw.check({ from: this.me, ...bridge2Tx(amt) }); out.push("guardia deja pasar Bridge2"); } catch (e) { out.push(`guardia BLOQUEA Bridge2 (agregar ${HL_BRIDGE2} a WITHDRAW_WHITELIST): ${e.message.slice(0, 60)}`); } }
       const r = await fetch(`${IRIS()}/v2/publicKeys`, { signal: AbortSignal.timeout(15_000) }).catch((e) => ({ ok: false, status: e.message }));
       out.push(`Iris ${r.ok ? "responde" : `NO responde (${r.status})`}`);
-      const st = await this.hl().info.clearinghouseState({ user: this.me });
-      out.push(`cuenta HL del bot leída (valor $${Number(st.marginSummary.accountValue).toFixed(2)})`);
-      await this.note(`ENSAYO ruta barata $${usd} (Base → CCTP → Arbitrum → Bridge2 → usdSend): ${out.join(" · ")} · no se envió nada`);
+      const mode = await this.hlMode(this.me);
+      out.push(`cuenta HL del bot leída (${mode ?? "modo sin leer"}, valor $${(await this.hlValue(mode)).toFixed(2)})`);
+      out.push(`último paso: ${UNIFIED(mode) ? "sendAsset desde spot (cuenta unificada)" : "usdSend"}`);
+      await this.note(`ENSAYO ruta barata $${usd} (Base → CCTP → Arbitrum → Bridge2 → envío en Hyperliquid): ${out.join(" · ")} · no se envió nada`);
     } catch (e) { await this.note(`ENSAYO ruta barata: error ${(e.shortMessage || e.message || String(e)).slice(0, 160)} · ${out.join(" · ")}`); }
   }
 
@@ -184,21 +219,29 @@ export class CctpLiveDeposit {
       r.step = "enviar"; await this.save();
     }
     if (r.step === "enviar") {
-      r.stopAt = "usdSend a la cuenta del live";
+      r.stopAt = "envío a la cuenta del live (Hyperliquid)";
+      const [meMode, destMode] = await Promise.all([this.hlMode(this.me), this.hlMode(r.dest)]);
+      if (meMode === null) return { ok: false, why: "no se pudo leer el modo de la cuenta de Hyperliquid del bot" };
+      const plan = hlSendPlan(meMode, destMode, r.dest, r.usd, UNIFIED(meMode) ? await this.usdcToken() : null);
       try {
-        const res = await this.hl().ex.usdSend({ destination: r.dest, amount: r.usd.toFixed(2) });
-        if (res?.status && res.status !== "ok") return stop(`usdSend respondió ${JSON.stringify(res).slice(0, 120)}`);
+        const res = await this.hl().ex[plan.how](plan.args);
+        if (res?.status && res.status !== "ok") return stop(`${plan.how} respondió ${JSON.stringify(res).slice(0, 120)}`);
       } catch (e) {
         const m = e.message || String(e);
-        // rechazo explícito de Hyperliquid (no se movió nada) → reintenta; lo demás es ambiguo → parado
-        if (/insufficient|Insufficient|must|invalid|Invalid/.test(m)) return { ok: false, why: `usdSend rechazado: ${m.slice(0, 120)}` };
-        return stop(`usdSend sin respuesta clara: ${m.slice(0, 120)}`);
+        // rechazo explícito de Hyperliquid (no se movió nada) → reintenta; a los 5 rechazos se para; lo demás es ambiguo → parado
+        if (hlRejected(m)) {
+          r.rejects = (r.rejects ?? 0) + 1; await this.save();
+          if (r.rejects >= 5) return stop(`${plan.how} rechazado 5 veces (no se movió nada; el USDC sigue en la cuenta HL del bot): ${m.slice(0, 120)}`);
+          return { ok: false, why: `${plan.how} rechazado (${r.rejects} de 5, no se movió nada): ${m.slice(0, 120)}` };
+        }
+        return stop(`${plan.how} sin respuesta clara: ${m.slice(0, 120)}`);
       }
+      r.how = plan.how;
       r.step = "hecho"; r.at = Date.now();
-      this.s.done = [...(this.s.done ?? []), { who: r.who, dest: r.dest, usd: r.usd, burnTx: r.burnTx, mintTx: r.mintTx, b2Tx: r.b2Tx, at0: r.at0, at: r.at }].slice(-100);
+      this.s.done = [...(this.s.done ?? []), { who: r.who, dest: r.dest, usd: r.usd, burnTx: r.burnTx, mintTx: r.mintTx, b2Tx: r.b2Tx, how: r.how, at0: r.at0, at: r.at, resumed: !!r.resumed }].slice(-100);
       this.s.cur = null; await this.save();
-      await this.note(`${r.who}: HECHO · $${r.usd.toFixed(2)} de Base → cuenta de Hyperliquid ${r.dest} en ${Math.round((r.at - r.at0) / 60_000)} min · costo: solo gas (sin Relay)`);
-      return { ok: true, usd: r.usd, out: r.usd, dest: r.dest };
+      await this.note(`${r.who}: HECHO · $${r.usd.toFixed(2)} de Base → cuenta de Hyperliquid ${r.dest} en ${Math.round((r.at - r.at0) / 60_000)} min (${r.how}${r.resumed ? ", envío retomado" : ""}) · costo: solo gas (sin Relay)`);
+      return { ok: true, usd: r.usd, out: r.usd, dest: r.dest, rescued: !!r.resumed };
     }
     return { ok: false, why: `paso desconocido ${r.step}` };
   }
