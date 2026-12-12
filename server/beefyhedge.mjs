@@ -32,6 +32,21 @@ export const BH = {
   RPCS: ["https://optimism-rpc.publicnode.com", "https://mainnet.optimism.io", "https://optimism.drpc.org", "https://1rpc.io/op"],
   DEST: { gas: { id: 10, currency: "0x0000000000000000000000000000000000000000" }, op: { id: 10, currency: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85" }, hl: { id: 1337, currency: "0x00000000000000000000000000000000" } },
 };
+// Depósito a un live (cctphl.mjs, store "livedep"): el USDC pasa por la cuenta de Hyperliquid del bot, la misma que lleva el corto
+// de la beefy-op. Jose (12 dic): mientras está ahí NO es de la beefy-op ("su máximo incluía los $50 de TECHO LENTO que pasaron por
+// su cuenta de Hyperliquid"). Ya acreditado (paso "enviar", o parado en ese paso) se resta; en "credito" (o parado antes de saber
+// si llegó) no se sabe si ya está en la cuenta: unsure, y el ciclo no mueve el máximo, ni avisa, ni imprime línea.
+export function liveTransit(ld) {
+  const c = ld?.cur; if (!c || !c.b2Tx || !(c.usd > 0)) return { usd: 0, unsure: false };
+  if (c.step === "enviar" || (c.step === "parado" && /^envío/.test(c.stopAt ?? ""))) return { usd: c.usd, unsure: false };
+  if (c.step === "credito" || c.step === "parado") return { usd: 0, unsure: true };
+  return { usd: 0, unsure: false };
+}
+// máximo y caída sobre el RESULTADO (capital − base con depósitos), no sobre el capital: un depósito no es un nuevo máximo
+export function drawdown(peakRes, res, capAvg) {
+  const peak = Math.max(peakRes ?? res, res);
+  return { peak, pct: capAvg > 0 ? ((peak - res) / capAvg) * 100 : 0 };
+}
 const I = new ethers.Interface([
   "function balanceOf(address) view returns (uint256)",
   "function getPricePerFullShare() view returns (uint256)",
@@ -234,12 +249,13 @@ export class BeefyHedge {
     const b = this.s.base ?? { opUsdc: 0, opWeth: 0, hl: 0 };
     const loose$ = Math.max(0, Number(wU) / 1e6 - b.opUsdc) + Math.max(0, Number(wE) / 1e18 - b.opWeth) * px;
     const h = await this.hl.state(BH.COIN);
+    const tr = liveTransit(await this.store.get("livedep").catch(() => null)), hlOwn = h.account - b.hl - tr.usd;
     let inRange = null, openFrac = null;
     try { const [st] = await this.c(r.clm, "strategy"); const [[lo, hi], [p]] = await Promise.all([this.c(st, "range"), this.c(st, "price")]); inRange = p >= lo && p <= hi; openFrac = openIlFrac(Number(p), Number(lo), Number(hi)); } catch {}
     const ourSh = Number(vs * ppfs / 10n ** 18n + loose) / 1e18, ts$ = Number(ts) / 1e18;
     const [bU, bE] = r.usdcIs0 ? [b0, b1] : [b1, b0], vpsUsd = ts$ > 0 ? (Number(bE) / 1e18 * px + Number(bU) / 1e6) / ts$ : 0;
     const perSh = ts$ > 0 ? { eth: Number(bE) / 1e18 / ts$, usdc: Number(bU) / 1e6 / ts$ } : null;
-    return { px, funding, lpEth, lpUsdc, lp, loose: loose$, h, inRange, openFrac, ourSh, vpsUsd, perSh, hlOwn: h.account - b.hl, capital: lp + loose$ + (h.account - b.hl) };
+    return { px, funding, lpEth, lpUsdc, lp, loose: loose$, h, inRange, openFrac, ourSh, vpsUsd, perSh, hlOwn, transit: tr, capital: lp + loose$ + hlOwn };
   }
 
   // ---------------------------------------------------------------- ciclo
@@ -315,7 +331,7 @@ export class BeefyHedge {
       const r2 = await this.read();
       const dep = run.opGot + run.hlGot;
       this.s.opened = { at: Date.now(), tag, deposited: dep, lpUsd: run.opGot, hlUsd: run.hlGot, capital0: r2.capital, px0: r2.px };
-      this.s.peak = r2.capital; run.done = true; run.step = "hecho";
+      this.s.peakRes = 0; run.done = true; run.step = "hecho";
       await this.note(`ABIERTA · depositado $${dep.toFixed(2)} (vault $${run.opGot.toFixed(2)} + margen $${run.hlGot.toFixed(2)}) · capital $${r2.capital.toFixed(2)} · LP $${r2.lp.toFixed(2)} (${r2.lpEth.toFixed(5)} ETH + $${r2.lpUsdc.toFixed(2)}) · corto ${r2.h.size} ETH · ETH $${r2.px}`);
       this.lastLine = 0;
     }
@@ -330,16 +346,18 @@ export class BeefyHedge {
       this.s.rebal++; this.s.rebalUsd += f.sz * f.px; this.s.rebalFeeUsd += f.sz * f.px * 0.00045;
       await this.note(`reajuste del corto: ${o.isBuy ? "compra" : "venta"} ${f.sz} ETH a $${f.px} · ETH del LP ${r.lpEth.toFixed(5)} · corto antes ${r.h.size}`);
     }
-    this.s.peak = Math.max(this.s.peak ?? 0, r.capital);
     this.s.last = { t: now, capital: r.capital, lp: r.lp, lpEth: r.lpEth, short: r.h.size, px: r.px, acct: r.h.account, usage: r.h.usage, liqPx: r.h.liqPx, funding: r.h.funding, inRange: r.inRange };
     if (r.inRange === false) this.s.outSince ??= now; else this.s.outSince = null;
     // con un depósito en camino (salió de Base y aún no llega) el capital no lo cuenta: no hay línea ni avisos hasta que llegue
     if (this.s.add && !this.s.add.done && this.s.add.step === "esperar") return;
+    // depósito a un live acreditándose en la cuenta de Hyperliquid del bot: no se sabe si ya cuenta; igual que arriba
+    if (r.transit?.unsure) return;
     if (now - this.lastLine >= cfg.lineMin * 60_000) { this.lastLine = now; await this.diag(this.line(r)); }
     // avisos (reglas de salida del doc 68: avisan, no cierran)
-    const dd = this.s.peak > 0 ? (1 - r.capital / this.s.peak) * 100 : 0;
+    const o0 = this.s.opened, cb = capitalBase(o0.capital0 ?? o0.deposited, o0.at, this.s.adds ?? []), res = r.capital - cb.base;
+    const d = drawdown(this.s.peakRes, res, cb.avg || cb.base); this.s.peakRes = d.peak;
     const warn = [];
-    if (dd >= 3) warn.push(`capital ${dd.toFixed(1)} % debajo de su máximo (regla de salida: −3 %)`);
+    if (d.pct >= 3) warn.push(`resultado ${d.pct.toFixed(1)} % del capital debajo de su máximo (máximo ${d.peak >= 0 ? "+" : "−"}$${Math.abs(d.peak).toFixed(2)}, hoy ${res >= 0 ? "+" : "−"}$${Math.abs(res).toFixed(2)}; regla de salida: −3 %)`);
     if (r.h.liqPx && (r.h.liqPx - r.px) / r.px < 0.15) warn.push(`precio a ${(((r.h.liqPx - r.px) / r.px) * 100).toFixed(1)} % de la liquidación del corto ($${r.h.liqPx})`);
     if (r.h.usage > 0.6) warn.push(`margen usado ${(r.h.usage * 100).toFixed(0)} %`);
     if (this.s.outSince && now - this.s.outSince > 24 * 3600_000) warn.push("el CLM lleva más de 24 h fuera de rango");
@@ -422,7 +440,7 @@ export class BeefyHedge {
       }
       const r2 = await this.read(), o0 = this.s.opened, cb = capitalBase(o0.capital0 ?? o0.deposited, o0.at, this.s.adds ?? []);
       if (a.run?.clmShares && r2.perSh) { const sh = Number(BigInt(a.run.clmShares)) / 1e18; (this.s.tranches ??= []).push({ t: a.t, sh, eth: sh * r2.perSh.eth, usdc: sh * r2.perSh.usdc, src: `depósito ${a.n}` }); }
-      a.step = "hecho"; a.done = true; a.capAfter = r2.capital; this.s.peak = Math.max(this.s.peak ?? 0, r2.capital); this.lastLine = 0;
+      a.step = "hecho"; a.done = true; a.capAfter = r2.capital; this.lastLine = 0;
       await this.note(`depósito ${a.n} hecho: $${a.usd.toFixed(2)} · antes: capital $${a.capBefore != null ? a.capBefore.toFixed(2) : "?"} · después: capital $${r2.capital.toFixed(2)} · LP $${r2.lp.toFixed(2)} (${r2.lpEth.toFixed(5)} ETH + $${r2.lpUsdc.toFixed(2)}) · corto ${r2.h.size} ETH · depositado en total $${cb.base.toFixed(2)} (base al abrir $${(o0.capital0 ?? o0.deposited).toFixed(2)} + $${cb.addUsd.toFixed(2)} en ${cb.n})`);
       await this.save();
     }
