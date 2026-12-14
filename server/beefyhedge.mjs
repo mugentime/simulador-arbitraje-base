@@ -38,7 +38,8 @@ export const BH = {
 // si llegó) no se sabe si ya está en la cuenta: unsure, y el ciclo no mueve el máximo, ni avisa, ni imprime línea.
 export function liveTransit(ld) {
   const c = ld?.cur; if (!c || !c.b2Tx || !(c.usd > 0)) return { usd: 0, unsure: false };
-  if (c.step === "enviar" || (c.step === "parado" && /^envío/.test(c.stopAt ?? ""))) return { usd: c.usd, unsure: false };
+  // con la transferencia rápida de CCTP lo acreditado es el monto menos la comisión de Circle (c.net, 6 decimales)
+  if (c.step === "enviar" || (c.step === "parado" && /^envío/.test(c.stopAt ?? ""))) return { usd: c.net ? Number(BigInt(c.net)) / 1e6 : c.usd, unsure: false };
   if (c.step === "credito" || c.step === "parado") return { usd: 0, unsure: true };
   return { usd: 0, unsure: false };
 }

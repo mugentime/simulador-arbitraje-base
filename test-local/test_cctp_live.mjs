@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ethers } from "ethers";
 process.env.PRIVATE_KEY ??= "0x" + "22".repeat(32);
 const M = await import("../server/cctphl.mjs");
-const { CctpLiveDeposit, burnTx, parseIris, findHlDeposit, toUnits, CCTP, USDC, HL_BRIDGE2, pad32, hlSendPlan, hlRejected } = M;
+const { CctpLiveDeposit, burnTx, fastFee, feeExecuted, parseIris, findHlDeposit, toUnits, CCTP, USDC, HL_BRIDGE2, pad32, hlSendPlan, hlRejected } = M;
 const me = new ethers.Wallet(process.env.PRIVATE_KEY).address;
 const I = new ethers.Interface(["function depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)", "function transfer(address,uint256)"]);
 
@@ -107,5 +107,26 @@ assert.ok(hlRejected("Action disabled when unified account is active")); assert.
   z._hl = { info: x._hl.info, ex: { sendAsset: async () => { throw new Error("Action disabled"); } } };
   for (let i = 0; i < 4; i++) assert.equal((await z.deposit("techo-lento", tl, 0)).hold, undefined);
   assert.equal((await z.deposit("techo-lento", tl, 0)).hold, true);
+}
+// transferencia rápida (13 dic): comisión de Circle, umbral 1000, lo acreditado = monto − comisión, al centavo
+{
+  const fees = [{ finalityThreshold: 1000, minimumFee: 1 }, { finalityThreshold: 2000, minimumFee: 0 }];
+  const fp = fastFee(fees, 50_000_000n); assert.equal(fp.bps, 1); assert.equal(fp.maxFee, "6251");
+  assert.equal(fastFee(fees, 50_000_000n, 0.5), null); assert.equal(fastFee(null, 50_000_000n), null); assert.equal(fastFee({ messages: [] }, 50_000_000n), null);
+  const fb = I.decodeFunctionData("depositForBurn", burnTx(me, 50_000_000n, fp).data); assert.equal(fb[5], 6251n); assert.equal(Number(fb[6]), 1000);
+  assert.equal(feeExecuted({ messages: [{ decodedMessage: { decodedMessageBody: { feeExecuted: "5000" } } }] }), 5000n);
+  const Wf = world(); const { d: x, notes: nf } = mk(Wf.fund); await x.init();
+  // el mundo simulado acuña monto − 5000 (comisión cobrada)
+  const send0 = Wf.fund.sendOn; Wf.fund.sendOn = async (k, tx) => { const h = await send0(k, tx); if (k === "arbitrum" && tx.to === CCTP.transmitter) Wf.w.arbUsdc -= 5000n; if (k === "arbitrum" && tx.to === USDC.arbitrum) Wf.w.arbUsdc += 5000n; return h; };
+  const sends = []; x._hl = { info: { userAbstraction: async () => "default", userNonFundingLedgerUpdates: async () => Wf.w.hlUpdates }, ex: { usdSend: async (p) => { sends.push(p); return { status: "ok" }; } } };
+  globalThis.fetch = async (u) => ({ ok: true, json: async () => (String(u).includes("/fees/") ? fees : Wf.w.iris) });
+  let q = await x.deposit("bb7", dest, 50); assert.equal(q.inFlight, true); assert.match(nf.at(-1), /transferencia rápida/);
+  Wf.w.iris = { messages: [{ status: "complete", message: "0x01", attestation: "0x02", decodedMessage: { decodedMessageBody: { feeExecuted: "5000" } } }] };
+  q = await x.deposit("bb7", dest, 50); assert.equal(x.s.cur.net, "49995000"); assert.equal(q.inFlight, true);
+  Wf.w.hlUpdates = [{ time: Date.now(), delta: { type: "deposit", usdc: "49.995" } }];
+  q = await x.deposit("bb7", dest, 50); assert.equal(q.ok, true); assert.equal(q.usd, 49.99); assert.deepEqual(sends, [{ destination: dest, amount: "49.99" }]);
+  assert.match(nf.at(-1), /HECHO · \$49\.99.*transferencia rápida.*comisión de Circle \$0\.0050/);
+  // CCTP_FAST=0 → estándar
+  process.env.CCTP_FAST = "0"; assert.equal(await x.fastPlan(50_000_000n), null); delete process.env.CCTP_FAST;
 }
 console.log("OK cctp live", notes.length);

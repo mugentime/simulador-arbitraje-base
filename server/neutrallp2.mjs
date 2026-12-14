@@ -546,6 +546,12 @@ export class NeutralLp2 {
       if (now - (this.s.routeNoteAt ?? 0) > 20 * 3600_000) { this.s.routeNoteAt = now; await this.note(`depósito del día: le tocaba a la ${who}, pero ${res.why} · entra a la espejo`); }
       return null;
     }
+    if (res.inFlight) {
+      // ya salió de la wallet (quemado en Base): va en camino; se avisa una vez por paso, no cada minuto
+      const k = `${who}:${res.why}`;
+      if (this.s.inFlightNote !== k) { this.s.inFlightNote = k; await this.save(); await this.note(`depósito del día → ${who} en camino (ya salió de la wallet) · ${res.why}`); }
+      return false;
+    }
     await this.note(`depósito del día → ${who} pospuesto (el USDC sigue en la wallet) · ${res.why} · reintenta en ${cfg.compoundCooldownMin} min`);
     return false;
   }
