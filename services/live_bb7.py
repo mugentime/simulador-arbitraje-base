@@ -6,6 +6,9 @@
 # se guarda en /data/key_bb7.json y nunca se imprime. Sin fondos no opera.
 # Variables: NOTIONAL_USD (15), LEVERAGE (5), MAX_OPEN (10), LIVE_ENTRIES (1 = abre; 0 = solo gestiona salidas),
 # CLOSE_ALL (1 = cierra todo y no abre), MIN_EQUITY_USD (25: debajo no abre nuevas).
+# RESUMEN (2026-12-14): metido_usd = fondeo + depósitos − retiros, leído del ledger de Hyperliquid (userNonFundingLedgerUpdates,
+# cada 10 min, guardado en el estado); DEPOSITOS_EXTRA_USD (opcional) se suma como respaldo. ganancia_usd = valor_cuenta_usd −
+# metido_usd; valor_cuenta_usd = USDC total del spot (cuenta unificada; ya trae el PnL abierto). Log "DEPOSITO +$X (metido ahora $Y)".
 import os, json, time, math, threading, statistics, traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from eth_account import Account
@@ -111,7 +114,99 @@ def account():
         eq = perp_val + (float(usdc["total"]) - float(usdc["hold"]) if usdc else 0.0)
     pos = {p["position"]["coin"]: float(p["position"]["szi"]) for p in cs["assetPositions"]}
     upnl = sum(float(p["position"]["unrealizedPnl"]) for p in cs["assetPositions"])
-    return {"equity": eq, "used": used, "free": eq - used, "pos": pos, "upnl": upnl, "mode": mode}
+    # Valor para el RESUMEN (revisado 2026-12-14 con datos reales). En la cuenta unificada el accountValue del perp es solo el
+    # margen; el USDC total del spot YA incluye el PnL abierto (spot − PnL abierto se queda fijo mientras el precio se mueve),
+    # así que el total es el USDC total del spot, sin volver a sumar el PnL. Es el mismo número que "equity".
+    valor = eq
+    return {"equity": eq, "valor": valor, "used": used, "free": eq - used, "pos": pos, "upnl": upnl, "mode": mode}
+
+
+# ---------- lo metido (fondeo + depósitos − retiros), Jose 2026-12-14 ----------
+DEPOSITOS_EXTRA = float(os.environ.get("DEPOSITOS_EXTRA_USD", "0") or 0)  # respaldo manual, se suma a lo metido
+LEDGER_EVERY_S = 600
+ME_L = ME.lower()
+
+
+def ledger_mov(u):
+    """Movimiento de dinero que entra (+) o sale (−) de esta cuenta, o None. Sin PnL, comisiones de trading ni funding."""
+    d = u.get("delta", {})
+    ty = d.get("type")
+    src, dst = (d.get("user") or "").lower(), (d.get("destination") or "").lower()
+    fee = float(d.get("fee") or 0)
+    if ty == "deposit":
+        usd = float(d.get("usdc", 0))
+    elif ty == "withdraw":
+        usd = -(float(d.get("usdc", 0)) + fee)
+    elif ty in ("send", "spotTransfer", "internalTransfer", "subAccountTransfer"):
+        if ty == "send":
+            amt = float(d["amount"]) if d.get("token") == "USDC" else float(d.get("usdcValue") or 0)
+            if d.get("feeToken") not in (None, "", "USDC"):
+                fee = 0.0
+        elif ty == "spotTransfer":
+            amt = float(d.get("usdcValue") or 0)
+        else:
+            amt = float(d.get("usdc", 0))
+        if src == dst:
+            return None  # entre dex/spot de la misma cuenta
+        if dst == ME_L:
+            usd = amt  # lo que llega; la comisión la paga quien envía
+        elif src == ME_L:
+            usd = -(amt + fee)
+        else:
+            return None
+    else:
+        return None  # accountClassTransfer (spot↔perp propio), vaults, etc.
+    if abs(usd) < 1e-9:
+        return None
+    return {"t": int(u["time"]), "hash": u.get("hash"), "tipo": ty, "usd": round(usd, 6),
+            "de": src or None, "para": dst or None}
+
+
+def refresh_ledger(force=False):
+    """Lee userNonFundingLedgerUpdates (incremental) y guarda los movimientos en el estado. Escribe DEPOSITO/RETIRO al ver uno nuevo."""
+    L = st.setdefault("ledger", {"hasta": None, "movs": [], "t_consulta": 0})
+    if not force and time.time() - L["t_consulta"] < LEDGER_EVERY_S:
+        return False
+    start = 0 if L["hasta"] is None else max(0, L["hasta"] - 300_000)
+    vistos = {(m["hash"], m["tipo"], m["usd"]) for m in L["movs"]}
+    nuevos, hasta = [], L["hasta"] or 0
+    while True:
+        r = retry(info.post, "/info", {"type": "userNonFundingLedgerUpdates", "user": ME, "startTime": start})
+        if not r:
+            break
+        for u in r:
+            hasta = max(hasta, int(u["time"]))
+            m = ledger_mov(u)
+            if m and (m["hash"], m["tipo"], m["usd"]) not in vistos:
+                vistos.add((m["hash"], m["tipo"], m["usd"]))
+                nuevos.append(m)
+        if len(r) < 500:
+            break
+        start = max(int(u["time"]) for u in r) + 1
+    L["t_consulta"], L["hasta"] = time.time(), hasta or L["hasta"]
+    for m in sorted(nuevos, key=lambda x: x["t"]):
+        L["movs"].append(m)
+        st["metido_usd"] = metido()
+        if m["usd"] > 0:
+            log(f"DEPOSITO +${m['usd']:.2f} (metido ahora ${st['metido_usd']:.2f})")
+        else:
+            log(f"RETIRO -${-m['usd']:.2f} (metido ahora ${st['metido_usd']:.2f})")
+    st["metido_usd"] = metido()
+    save()
+    return bool(nuevos)
+
+
+def metido():
+    movs = st.get("ledger", {}).get("movs", [])
+    base = sum(m["usd"] for m in movs) if movs else (st["capital_base"] or 0.0)  # sin ledger: el fondeo detectado
+    return round(base + DEPOSITOS_EXTRA, 6)
+
+
+def depositos_lista():
+    out = [{"fecha_mx": mx(m["t"]), "monto_usd": round(m["usd"], 4), "tipo": m["tipo"]} for m in st.get("ledger", {}).get("movs", [])]
+    if DEPOSITOS_EXTRA:
+        out.append({"fecha_mx": None, "monto_usd": DEPOSITOS_EXTRA, "tipo": "DEPOSITOS_EXTRA_USD"})
+    return out
 
 
 def exchange():
@@ -293,13 +388,19 @@ def summary(acc=None):
         d["ops"] += 1
         d["pnl_usd"] = round(d["pnl_usd"] + t["pnl_usd"], 4)
     eq = acc["equity"] if acc else None
+    val = acc["valor"] if acc else None
+    met = metido() if base else None
+    gan = round(val - met, 4) if (val is not None and met) else None
     tam = f"{NOTIONAL_PCT*100:.3f} % de la cuenta (mín. ${NOTIONAL:.0f})" if NOTIONAL_PCT > 0 else f"${NOTIONAL:.0f}"
     return {"estrategia": f"LIVE Bollinger 5m 7 monedas · n{N} σ{K} · TP {TPM}σ · 12 h · {tam} a {LEV}x · máx {MAX_OPEN}",
             "usd_por_operacion": op_usd(eq) if eq is not None else None,
             "cuenta": ME, "ahora": int(time.time() * 1000), "fondeada_mx": mx(st["fondeada_t"]) if st["fondeada_t"] else None,
-            "dias": round(days, 2), "capital_inicial_usd": base, "valor_cuenta_usd": round(eq, 4) if eq is not None else None,
-            "cambio_cuenta_usd": round(eq - base, 4) if (eq is not None and base) else None,
-            "pct_dia_cuenta": round((eq - base) / base * 100 / days, 3) if (eq is not None and base and days > 0.01) else None,
+            "dias": round(days, 2), "capital_inicial_usd": base,
+            "metido_usd": round(met, 4) if met else None, "depositos": depositos_lista(),
+            "valor_cuenta_usd": round(val, 4) if val is not None else None,
+            "ganancia_usd": gan, "ganancia_pct": round(gan / met * 100, 3) if gan is not None else None,
+            "cambio_cuenta_usd": gan,
+            "pct_dia_cuenta": round(gan / met * 100 / days, 3) if (gan is not None and days > 0.01) else None,
             "senales": st["senales"], "senales_moneda": st["senales_moneda"], "operaciones": len(tr),
             "aciertos_pct": round(gan / len(tr) * 100, 1) if tr else None,
             "tp": sum(t["motivo"] == "tp" for t in tr), "tiempo": sum(t["motivo"] == "tiempo" for t in tr),
@@ -349,6 +450,11 @@ while True:
                 last_wait = time.time()
                 log(f"ESPERANDO FONDOS en {ME} (valor ${eq:.2f}); sin fondos no opera")
         if st["capital_base"]:
+            try:
+                refresh_ledger()
+            except Exception as e:
+                st["ledger"]["t_consulta"] = time.time()  # reintenta en el siguiente intervalo, no cada ciclo
+                log(f"ERROR ledger: {e}")
             st["pico_usd"] = max(st["pico_usd"] or eq, eq)
             st["peor_caida_usd"] = min(st["peor_caida_usd"], eq - st["pico_usd"])
         mids = retry(info.all_mids)
