@@ -390,7 +390,7 @@ def summary(acc=None):
     eq = acc["equity"] if acc else None
     val = acc["valor"] if acc else None
     met = metido() if base else None
-    gan = round(val - met, 4) if (val is not None and met) else None
+    ganancia = round(val - met, 4) if (val is not None and met) else None
     tam = f"{NOTIONAL_PCT*100:.3f} % de la cuenta (mín. ${NOTIONAL:.0f})" if NOTIONAL_PCT > 0 else f"${NOTIONAL:.0f}"
     return {"estrategia": f"LIVE Bollinger 5m 7 monedas · n{N} σ{K} · TP {TPM}σ · 12 h · {tam} a {LEV}x · máx {MAX_OPEN}",
             "usd_por_operacion": op_usd(eq) if eq is not None else None,
@@ -398,9 +398,9 @@ def summary(acc=None):
             "dias": round(days, 2), "capital_inicial_usd": base,
             "metido_usd": round(met, 4) if met else None, "depositos": depositos_lista(),
             "valor_cuenta_usd": round(val, 4) if val is not None else None,
-            "ganancia_usd": gan, "ganancia_pct": round(gan / met * 100, 3) if gan is not None else None,
-            "cambio_cuenta_usd": gan,
-            "pct_dia_cuenta": round(gan / met * 100 / days, 3) if (gan is not None and days > 0.01) else None,
+            "ganancia_usd": ganancia, "ganancia_pct": round(ganancia / met * 100, 3) if ganancia is not None else None,
+            "cambio_cuenta_usd": ganancia,
+            "pct_dia_cuenta": round(ganancia / met * 100 / days, 3) if (ganancia is not None and days > 0.01) else None,
             "senales": st["senales"], "senales_moneda": st["senales_moneda"], "operaciones": len(tr),
             "aciertos_pct": round(gan / len(tr) * 100, 1) if tr else None,
             "tp": sum(t["motivo"] == "tp" for t in tr), "tiempo": sum(t["motivo"] == "tiempo" for t in tr),
