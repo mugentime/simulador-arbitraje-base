@@ -56,6 +56,18 @@ export function lateOk(ageMin, px, P, cfg = CFG) {
   if (used > cfg.maxTpUsed) return { ok: false, why: `señal tardía (${ageMin.toFixed(0)} min) y el precio ${px} ya recorrió ${(used * 100).toFixed(0)} % del camino al TP (máximo ${(cfg.maxTpUsed * 100).toFixed(0)} %)` };
   return { ok: true, late: true, used };
 }
+/** Valor de la cuenta, margen usado y margen libre (pura). Jose 2026-12-13: a las 20:57 la cuenta pasó a "unifiedAccount" y el
+ *  live leía $110 de una cuenta con $212.81 (todo el USDC queda en spot; el estado de perps solo trae el margen aislado ocupado y
+ *  withdrawable 0), así que omitía todas las señales "sin margen". En cuenta unificada / portfolio margin el valor es el USDC spot
+ *  total (ya trae el PnL abierto, igual que server/hl.mjs y live_bb7) y lo libre es total − retenido. Si el modo no se pudo leer,
+ *  se toma como unificada cuando el spot tiene retención y hay margen en uso. */
+export function tlAccount(ch, spotUsdc, mode) {
+  const n = (x) => { const v = Number(x ?? 0); return Number.isFinite(v) ? v : 0; };
+  const perp = n(ch?.marginSummary?.accountValue), used = n(ch?.marginSummary?.totalMarginUsed);
+  const unified = !!spotUsdc && (mode === "unifiedAccount" || mode === "portfolioMargin" || (mode !== "disabled" && mode !== "default" && spotUsdc.hold > 0 && used > 0));
+  if (unified) return { account: spotUsdc.total, used, free: Math.max(0, spotUsdc.total - spotUsdc.hold), unified: true };
+  return { account: perp, used, free: n(ch?.withdrawable), unified: false };
+}
 /** Tamaño ≥ usd de nocional al precio tope (pura). */
 export function sizeFor(usd, px, szDec, slip) {
   const q = 10 ** szDec, limitPx = px * (1 - slip);
@@ -97,17 +109,29 @@ class Live {
   }
   once(key, msg) { if (this.notes.has(key)) return; this.notes.set(key, msg); log(msg); }
 
+  /** Modo de cuenta ("unifiedAccount", "portfolioMargin", "disabled", "default"…); null si no se pudo leer. Caché 10 min. */
+  async mode() {
+    if (this._mode && Date.now() - this._mode.at < 600_000) return this._mode.v;
+    let v = null;
+    try { const j = await this.info.userAbstraction({ user: this.me }); v = typeof j === "string" ? j : null; } catch { v = null; }
+    if (v !== null) this._mode = { v, at: Date.now() };
+    return v ?? this._mode?.v ?? null;
+  }
   async read() {
-    const [ch, oo, mids] = await Promise.all([
+    const [ch, oo, mids, spot, mode] = await Promise.all([
       this.info.clearinghouseState({ user: this.me }),
       this.info.frontendOpenOrders({ user: this.me }),
       this.info.allMids(),
+      this.info.spotClearinghouseState({ user: this.me }).catch(() => null),
+      this.mode(),
     ]);
     const pos = new Map();
     for (const a of ch.assetPositions) { const p = a.position; if (Number(p.szi) !== 0) pos.set(p.coin, { szi: Number(p.szi), entry: Number(p.entryPx), upnl: Number(p.unrealizedPnl), margin: Number(p.marginUsed), liq: p.liquidationPx ? Number(p.liquidationPx) : null, funding: -Number(p.cumFunding?.sinceOpen ?? 0) }); }
     const orders = new Map();
     for (const o of oo) (orders.get(o.coin) ?? orders.set(o.coin, []).get(o.coin)).push(o);
-    return { pos, orders, mids, account: Number(ch.marginSummary.accountValue), used: Number(ch.marginSummary.totalMarginUsed), free: Number(ch.withdrawable) };
+    const usdc = (spot?.balances ?? []).find((b) => b.coin === "USDC");
+    const spotUsdc = usdc ? { total: Number(usdc.total), hold: Number(usdc.hold) } : null;
+    return { pos, orders, mids, mode, ...tlAccount(ch, spotUsdc, mode) };
   }
   async paper() {
     const r = await fetch(`${CFG.paper}/summary.json?t=${Date.now()}`, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(15_000) });
@@ -250,7 +274,7 @@ class Live {
       inicio: CFG.startMs, ahora: Date.now(), operaciones: rows.length, aciertos_pct: rows.length ? r6((wins / rows.length) * 100) : 0,
       neto_promedio_pct: rows.length ? r6(rows.reduce((a, r) => a + r.neto_pct, 0) / rows.length) : 0, pnl_usd: r6(pnl), funding_usd: r6(funding),
       liquidaciones: rows.filter((r) => r.motivo === "liquidacion").length, abiertas: st.pos.size, max_abiertas: this.maxOpen, margen_usado_usd: r6(st.used), margen_max_usd: r6(this.maxUsed),
-      no_realizado_usd: r6(upnl), cuenta_usd: r6(st.account), libre_usd: r6(st.free), paper_ok: !this.paperErr, paper_error: this.paperErr ?? null,
+      no_realizado_usd: r6(upnl), cuenta_usd: r6(st.account), libre_usd: r6(st.free), modo_cuenta: st.mode ?? null, paper_ok: !this.paperErr, paper_error: this.paperErr ?? null,
       paper_pnl_usd: pp?.pnl_usd ?? null, paper_operaciones: pp?.operaciones ?? null,
       posiciones: Object.fromEntries([...st.pos].map(([c, p]) => [c, { ...p, ordenes: (st.orders.get(c) ?? []).map((o) => `${o.isTrigger ? "SL" : "TP"} ${o.triggerPx && o.isTrigger ? o.triggerPx : o.limitPx}`) }])),
       trades: rows,
