@@ -1,26 +1,29 @@
 // LIVE de TECHO LENTO v2 en Hyperliquid (Jose 2026-12-09: "Inicia el live test de esta estrategia. No cierres el paper trading,
-// vamos a usarlo para comparar"). Servicio aparte: `node server/techolive.mjs` (el servicio live-techo-lento lo corre desde
-// SCRIPT_B64; esta es la copia de referencia, no la usa el worker).
+// vamos a usarlo para comparar"). Cuenta: wallet derivada de PRIVATE_KEY (server/tlwallet.mjs).
 //
-// Cómo decide: COPIA las señales del paper (paper-techo-lento /summary.json → "posiciones"). Así el universo de 74 monedas,
-// Bollinger 15m N80 k2, los filtros (liq antes que SL, 4σ > 6 %, amplitud > 80 %) y los niveles de TP y SL son exactamente
-// los del paper, y lo único que cambia es la ejecución real. Una posición del paper que aparece con entrada_t ≥ TL_START_MS y
-// de menos de TL_MAX_AGE_MIN minutos → corto real:
-//   · margen AISLADO, apalancamiento min(TL_LEV, máximo de la moneda);
-//   · venta IOC con tope (mark − TL_SLIP) por ≥ $TL_USD de nocional (redondeo del tamaño hacia arriba: Hyperliquid pide $10);
-//   · TP = compra límite reduce-only (GTC) al tp del paper; SL = stop de mercado reduce-only al sl del paper.
-// Si el paper cierra y el live sigue abierto (p. ej. una vela que el paper cuenta como TP sin que el límite se llene) → cierra
-// a mercado. Órdenes huérfanas (sin posición) → se cancelan. Si falta el TP o el SL de una posición → se vuelve a poner.
-// Sin volumen: todo se reconstruye de Hyperliquid (posiciones, órdenes abiertas y fills desde TL_START_MS).
-// Wallet: la derivada de PRIVATE_KEY (server/tlwallet.mjs). TL_LIVE=1 envía órdenes; si no, solo dice lo que haría.
-// TL_STOP=1: no abre nada nuevo y cierra todo a mercado.
-// Logs: "LIVE ARRANQUE", "LIVE ENTRADA <moneda> {json}", "LIVE CIERRE <moneda> <motivo> TRADE {json}", "LIVE RESUMEN {json}" cada
-// hora, "LIVE ERROR". Panel: /summary.json y /trades.csv.
-import http from "node:http";
-import { HttpTransport, InfoClient, ExchangeClient } from "@nktkas/hyperliquid";
-import { formatPrice, formatSize } from "@nktkas/hyperliquid/utils";
-import { tlWallet } from "./tlwallet.mjs";
+// v3 (Jose 2026-12-15: "definitivamente tenemos que arreglar esto… aplica todo"). Antes copiaba las señales del paper, que las
+// publica ≈ 2 min 9 s después del cierre de la vela, y entraba a mercado una por una: 0.21 % peor que el paper en promedio
+// (≈ $9 en 124 operaciones). Además pedía a Hyperliquid TODO su historial de fills y de funding cada 15 s y recibía
+// "429 Too Many Requests" cada hora. Ahora:
+//   A. Señal propia: velas de 15 min en tiempo real (WebSocket de Hyperliquid) y las MISMAS reglas del paper
+//      (server/techosignal.mjs, validado: 199 operaciones, 15 abiertas y filtros idénticos al paper). Decide ~1 s después
+//      del cierre de la vela.
+//   B. Todas las entradas de una vela en UNA orden (batch), con el apalancamiento ya fijado al arrancar; TP y SL también juntos.
+//   C. Menos consultas: fills y funding solo los nuevos (incrementales), funding cada hora, órdenes abiertas cada minuto,
+//      reintento con espera ante un 429 (sin perder la vuelta).
+//   E. Entrada con orden límite al precio de la señal (el cierre de la vela, el mismo que usa el paper): se llena a ese
+//      precio o mejor; si en TL_LIMIT_S segundos no se llena, se cancela y la señal se omite (TL_ENTRY=market vuelve a IOC).
+// El paper sigue corriendo para comparar (paper_pnl_usd en el RESUMEN).
+// TP = compra límite reduce-only (GTC) al tp de la señal; SL = stop de mercado reduce-only al sl. Posición aislada a
+// min(TL_LEV, máximo de la moneda). TL_STOP=1 cierra todo a mercado; TL_LIVE=0 deja de abrir (simula).
 
+import { HttpTransport, InfoClient, ExchangeClient, WebSocketTransport, SubscriptionClient } from "@nktkas/hyperliquid";
+import { formatPrice, formatSize } from "@nktkas/hyperliquid/utils";
+import { setMaxListeners } from "node:events";
+import { tlWallet } from "./tlwallet.mjs";
+import { BAR, N, UNIVERSO, evalSignal, breadthAt, idxOf, stats } from "./techosignal.mjs";
+
+setMaxListeners(500); // 74 suscripciones de velas en un solo WebSocket
 const E = (k, d) => process.env[k] ?? d;
 const CFG = {
   live: E("TL_LIVE", "0") === "1",
@@ -31,24 +34,25 @@ const CFG = {
   usdPct: Number(E("TL_USD_PCT", "0")), // Jose 2026-12-10: el monto por operación crece (y baja) en proporción al valor de la cuenta
   maxLev: Number(E("TL_LEV", "3")),
   slip: Number(E("TL_SLIP", "0.01")),
-  maxAgeMin: Number(E("TL_MAX_AGE_MIN", "12")), // señal "fresca": se copia como siempre
-  // Jose 2026-12-11: el paper a veces publica una señal un ciclo tarde (monedas sin operaciones en los primeros segundos de la vela de
-  // entrada: Hyperliquid aún no tiene esa vela) y el live la omitía por "17 min". Ahora una señal tardía se copia si el precio sigue
-  // cerca de la entrada del paper: no se ha comido más de TL_MAX_TP_USED del camino hacia el TP. Tope duro TL_MAX_LATE_MIN.
+  entry: E("TL_ENTRY", "limit"), // "limit" (al precio de la señal, E) o "market" (IOC)
+  limitS: Number(E("TL_LIMIT_S", "90")),
+  everyS: Math.max(5, Number(E("TL_EVERY_S", "15"))),
+  closeDelayMs: Number(E("TL_CLOSE_DELAY_MS", "1200")), // espera tras el cierre de la vela para recibir la última actualización
+  // (se conservan para las pruebas viejas; el live ya no copia señales del paper)
+  maxAgeMin: Number(E("TL_MAX_AGE_MIN", "12")),
   maxLateMin: Number(E("TL_MAX_LATE_MIN", "45")),
   maxTpUsed: Number(E("TL_MAX_TP_USED", "0.25")),
-  everyS: Math.max(5, Number(E("TL_EVERY_S", "15"))),
 };
 const log = (m) => console.log(`${new Date().toISOString().replace("T", " ").slice(0, 19)} ${m}`);
 const J = (o) => JSON.stringify(o);
 const r6 = (x) => Math.round(x * 1e6) / 1e6;
+const sleep = (ms) => new Promise((z) => setTimeout(z, ms));
 
 /** Nocional por operación: TL_USD_PCT × valor de la cuenta, nunca menos de TL_USD (pura). */
 export function opUsd(account, cfg = CFG) {
   return cfg.usdPct > 0 && account > 0 ? Math.max(cfg.usd, Math.floor(account * cfg.usdPct * 100) / 100) : cfg.usd;
 }
-/** ¿Se copia una señal de `ageMin` minutos con el precio actual `px`? (pura) Corto: el precio no debe haber bajado de la entrada del
- *  paper más de maxTpUsed × (entrada − TP). Fresca (≤ maxAgeMin) siempre pasa aquí; los límites de TP/SL se revisan aparte. */
+/** (v2, ya sin uso en el live) ¿Se copiaba una señal tardía del paper? (pura) */
 export function lateOk(ageMin, px, P, cfg = CFG) {
   if (ageMin <= cfg.maxAgeMin) return { ok: true };
   if (ageMin > cfg.maxLateMin) return { ok: false, why: `la señal del paper tiene ${ageMin.toFixed(0)} min (máximo ${cfg.maxLateMin})` };
@@ -56,11 +60,8 @@ export function lateOk(ageMin, px, P, cfg = CFG) {
   if (used > cfg.maxTpUsed) return { ok: false, why: `señal tardía (${ageMin.toFixed(0)} min) y el precio ${px} ya recorrió ${(used * 100).toFixed(0)} % del camino al TP (máximo ${(cfg.maxTpUsed * 100).toFixed(0)} %)` };
   return { ok: true, late: true, used };
 }
-/** Valor de la cuenta, margen usado y margen libre (pura). Jose 2026-12-13: a las 20:57 la cuenta pasó a "unifiedAccount" y el
- *  live leía $110 de una cuenta con $212.81 (todo el USDC queda en spot; el estado de perps solo trae el margen aislado ocupado y
- *  withdrawable 0), así que omitía todas las señales "sin margen". En cuenta unificada / portfolio margin el valor es el USDC spot
- *  total (ya trae el PnL abierto, igual que server/hl.mjs y live_bb7) y lo libre es total − retenido. Si el modo no se pudo leer,
- *  se toma como unificada cuando el spot tiene retención y hay margen en uso. */
+/** Valor de la cuenta, margen usado y margen libre (pura). Jose 2026-12-13: en cuenta unificada / portfolio margin el valor
+ *  es el USDC spot total (ya trae el PnL abierto) y lo libre es total − retenido. */
 export function tlAccount(ch, spotUsdc, mode) {
   const n = (x) => { const v = Number(x ?? 0); return Number.isFinite(v) ? v : 0; };
   const perp = n(ch?.marginSummary?.accountValue), used = n(ch?.marginSummary?.totalMarginUsed);
@@ -72,6 +73,11 @@ export function tlAccount(ch, spotUsdc, mode) {
 export function sizeFor(usd, px, szDec, slip) {
   const q = 10 ** szDec, limitPx = px * (1 - slip);
   return Math.ceil((usd / limitPx) * q - 1e-9) / q;
+}
+/** Tamaño de un corto: ≥ usd de nocional a la entrada y ≥ $10.5 al TP (Hyperliquid pide $10 también al cerrar) (pura). */
+export function shortSize(usd, entry, tp, szDec) {
+  const q = 10 ** szDec;
+  return Math.ceil(Math.max(usd / entry, 10.5 / tp) * q - 1e-9) / q;
 }
 /** Empareja los fills de una moneda en operaciones (cortos): abre con "Open Short", cierra con "Close Short" (pura). */
 export function tradesFromFills(fills) {
@@ -94,6 +100,19 @@ export function tradesFromFills(fills) {
   }
   return out.sort((a, b) => a.entrada_t - b.entrada_t);
 }
+/** Clave única de un fill (para juntar las lecturas incrementales sin duplicar) (pura). */
+export const fillKey = (f) => `${f.tid ?? ""}:${f.time}:${f.coin}:${f.oid}:${f.sz}:${f.px}`;
+/** Inserta/actualiza una vela [t,o,h,l,c] en la lista ordenada y recorta a `keep` (pura salvo por mutar `c`). */
+export function upsertCandle(c, x, keep = N + 40) {
+  const n = c.length;
+  if (!n || c[n - 1][0] < x[0]) c.push(x);
+  else if (c[n - 1][0] === x[0]) c[n - 1] = x;
+  else { const i = idxOf(c, x[0]); if (i >= 0) c[i] = x; else { c.push(x); c.sort((a, b) => a[0] - b[0]); } }
+  if (c.length > keep) c.splice(0, c.length - keep);
+  return c;
+}
+/** ¿Es un 429 (Hyperliquid limitando consultas)? */
+export const is429 = (e) => /429|Too Many Requests/i.test(String(e?.message ?? e)) || e?.response?.status === 429;
 
 class Live {
   constructor() {
@@ -101,202 +120,341 @@ class Live {
     this.t = new HttpTransport({ timeout: 20_000 });
     this.info = new InfoClient({ transport: this.t });
     this.ex = new ExchangeClient({ transport: this.t, wallet: this.w });
-    this.meta = null; this.notes = new Map(); this.closeMeta = new Map(); this.lastSummary = 0; this.state = null; this.busy = false;
-  }
-  async loadMeta() {
-    const m = await this.info.meta();
-    this.meta = new Map(m.universe.map((u, i) => [u.name, { id: i, szDec: u.szDecimals, maxLev: u.maxLeverage, delisted: !!u.isDelisted }]));
+    this.meta = null; this.notes = new Map(); this.lastSummary = 0; this.state = null;
+    this.candles = {}; this.levSet = new Set(); this.levels = new Map(); this.pending = new Map();
+    this.fills = new Map(); this.lastFillT = 0; this.funding = 0; this.lastFundT = 0; this.fundAt = 0;
+    this.orders = new Map(); this.ordersAt = 0; this.paperAt = 0; this.paperSum = null;
+    this.exec = { senales: 0, enviadas: 0, llenadas: 0, no_llenadas: 0, desliz: [], espera: [] };
+    this.e429 = []; this.queue = Promise.resolve(); this.wsOk = false; this.lastBar = 0;
   }
   once(key, msg) { if (this.notes.has(key)) return; this.notes.set(key, msg); log(msg); }
+  /** Serializa las tareas (vuelta normal y cierre de vela) para que no se pisen. */
+  run(fn) { const p = this.queue.then(fn, fn); this.queue = p.catch(() => {}); return p; }
+  /** Consulta con reintento ante 429: espera 2, 4, 8 s (C). */
+  async call(fn, tries = 4) {
+    for (let k = 0; ; k++) {
+      try { return await fn(); } catch (e) {
+        if (!is429(e) || k >= tries - 1) throw e;
+        this.e429.push(Date.now()); await sleep(2000 * 2 ** k);
+      }
+    }
+  }
 
-  /** Modo de cuenta ("unifiedAccount", "portfolioMargin", "disabled", "default"…); null si no se pudo leer. Caché 10 min. */
+  async loadMeta() {
+    const m = await this.call(() => this.info.meta());
+    this.meta = new Map(m.universe.map((u, i) => [u.name, { id: i, szDec: u.szDecimals, maxLev: u.maxLeverage, delisted: !!u.isDelisted }]));
+  }
+  lev(coin) { return Math.min(CFG.maxLev, this.meta.get(coin)?.maxLev ?? CFG.maxLev); }
+  coins() { return UNIVERSO.filter((c) => this.meta.get(c) && !this.meta.get(c).delisted); }
+
+  /** Velas iniciales por REST (una moneda a la vez, espaciadas) y luego WebSocket (A). */
+  async loadCandles(coins = this.coins(), gap = 1300) {
+    for (const coin of coins) {
+      try {
+        const d = await this.call(() => this.info.candleSnapshot({ coin, interval: "15m", startTime: Date.now() - (N + 30) * BAR, endTime: Date.now() + BAR }));
+        const c = this.candles[coin] ??= [];
+        for (const x of d ?? []) upsertCandle(c, [Number(x.t), Number(x.o), Number(x.h), Number(x.l), Number(x.c)]);
+      } catch (e) { log(`LIVE ERROR velas ${coin}: ${(e.message || String(e)).slice(0, 120)}`); }
+      await sleep(gap);
+    }
+  }
+  async startWs() {
+    this.wst = new WebSocketTransport();
+    this.sub = new SubscriptionClient({ transport: this.wst });
+    for (const coin of this.coins()) {
+      await this.sub.candle({ coin, interval: "15m" }, (x) => {
+        upsertCandle(this.candles[coin] ??= [], [Number(x.t), Number(x.o), Number(x.h), Number(x.l), Number(x.c)]);
+        this.wsAt = Date.now();
+      });
+    }
+    this.wsOk = true;
+    log(`LIVE velas en tiempo real: ${this.coins().length} monedas por WebSocket`);
+  }
+  /** Fija margen aislado y apalancamiento una vez por moneda (B: ya no en cada entrada). */
+  async setLev(coin) {
+    if (this.levSet.has(coin) || !CFG.live) return;
+    await this.ex.updateLeverage({ asset: this.meta.get(coin).id, isCross: false, leverage: this.lev(coin) });
+    this.levSet.add(coin);
+  }
+  async presetLev() {
+    for (const coin of this.coins()) { try { await this.setLev(coin); } catch (e) { this.once(`lev:${coin}`, `LIVE ERROR apalancamiento ${coin}: ${(e.message || String(e)).slice(0, 120)}`); } await sleep(400); }
+  }
+
+  /** Modo de cuenta; caché 10 min. */
   async mode() {
     if (this._mode && Date.now() - this._mode.at < 600_000) return this._mode.v;
     let v = null;
-    try { const j = await this.info.userAbstraction({ user: this.me }); v = typeof j === "string" ? j : null; } catch { v = null; }
+    try { const j = await this.call(() => this.info.userAbstraction({ user: this.me })); v = typeof j === "string" ? j : null; } catch { v = null; }
     if (v !== null) this._mode = { v, at: Date.now() };
     return v ?? this._mode?.v ?? null;
   }
-  async read() {
-    const [ch, oo, mids, spot, mode] = await Promise.all([
-      this.info.clearinghouseState({ user: this.me }),
-      this.info.frontendOpenOrders({ user: this.me }),
-      this.info.allMids(),
-      this.info.spotClearinghouseState({ user: this.me }).catch(() => null),
+  /** Estado de la cuenta (C: las órdenes abiertas solo cada minuto o si se pide). */
+  async read(withOrders = false) {
+    const [ch, mids, spot, mode] = await Promise.all([
+      this.call(() => this.info.clearinghouseState({ user: this.me })),
+      this.call(() => this.info.allMids()),
+      this.call(() => this.info.spotClearinghouseState({ user: this.me })).catch(() => null),
       this.mode(),
     ]);
+    if (withOrders || Date.now() - this.ordersAt > 60_000) {
+      const oo = await this.call(() => this.info.frontendOpenOrders({ user: this.me }));
+      this.orders = new Map(); for (const o of oo) (this.orders.get(o.coin) ?? this.orders.set(o.coin, []).get(o.coin)).push(o);
+      this.ordersAt = Date.now();
+    }
     const pos = new Map();
     for (const a of ch.assetPositions) { const p = a.position; if (Number(p.szi) !== 0) pos.set(p.coin, { szi: Number(p.szi), entry: Number(p.entryPx), upnl: Number(p.unrealizedPnl), margin: Number(p.marginUsed), liq: p.liquidationPx ? Number(p.liquidationPx) : null, funding: -Number(p.cumFunding?.sinceOpen ?? 0) }); }
-    const orders = new Map();
-    for (const o of oo) (orders.get(o.coin) ?? orders.set(o.coin, []).get(o.coin)).push(o);
     const usdc = (spot?.balances ?? []).find((b) => b.coin === "USDC");
     const spotUsdc = usdc ? { total: Number(usdc.total), hold: Number(usdc.hold) } : null;
-    return { pos, orders, mids, mode, ...tlAccount(ch, spotUsdc, mode) };
+    return { pos, orders: this.orders, mids, mode, ...tlAccount(ch, spotUsdc, mode) };
   }
-  async paper() {
-    const r = await fetch(`${CFG.paper}/summary.json?t=${Date.now()}`, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(15_000) });
-    if (!r.ok) throw new Error(`paper ${r.status}`);
-    const j = await r.json();
-    if (!(Date.now() - Number(j.ultimo_ciclo) < 20 * 60_000)) throw new Error(`paper sin ciclo reciente (último ${new Date(Number(j.ultimo_ciclo)).toISOString()})`);
-    return j;
+  /** Fills nuevos (C: incremental; la primera vez desde TL_START_MS). */
+  async newFills() {
+    const start = this.lastFillT ? this.lastFillT - 60_000 : CFG.startMs;
+    const d = (await this.call(() => this.info.userFillsByTime({ user: this.me, startTime: start, aggregateByTime: true }))) ?? [];
+    for (const f of d) { this.fills.set(fillKey(f), f); if (f.time > this.lastFillT) this.lastFillT = f.time; }
+    return [...this.fills.values()];
   }
-  /** Operaciones cerradas del paper (trades.csv), para confirmar que el paper de verdad cerró antes de cerrar el live. */
-  async paperTrades() {
-    const r = await fetch(`${CFG.paper}/trades.csv?t=${Date.now()}`, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(15_000) });
-    if (!r.ok) throw new Error(`paper trades ${r.status}`);
-    const [h, ...ls] = (await r.text()).trim().split(/\r?\n/);
-    const cols = h.split(",");
-    return ls.filter(Boolean).map((l) => Object.fromEntries(l.split(",").map((v, i) => [cols[i], v])));
+  /** Funding cobrado/pagado (C: incremental, una vez por hora). */
+  async updFunding() {
+    if (Date.now() - this.fundAt < 3600_000 && this.fundAt) return;
+    try {
+      // Hyperliquid devuelve como máximo 500 registros por consulta: se pagina (la v2 pedía todo cada 15 s y se quedaba en los
+      // primeros 500, así que su funding_usd dejó de moverse el 12 dic).
+      for (let k = 0; k < 20; k++) {
+        const d = await this.call(() => this.info.userFunding({ user: this.me, startTime: this.lastFundT ? this.lastFundT + 1 : CFG.startMs }));
+        for (const x of d ?? []) { const z = x.delta ?? x; this.funding += Number(z.usdc); if (x.time > this.lastFundT) this.lastFundT = x.time; }
+        if (!d || d.length < 500) break;
+        await sleep(1500);
+      }
+      this.fundAt = Date.now();
+    } catch (e) { if (!is429(e)) log(`LIVE ERROR funding: ${(e.message || String(e)).slice(0, 120)}`); }
   }
-  async fills() { return (await this.info.userFillsByTime({ user: this.me, startTime: CFG.startMs, aggregateByTime: true })) ?? []; }
+  async paperSummary() {
+    if (Date.now() - this.paperAt < 600_000) return this.paperSum;
+    this.paperAt = Date.now();
+    try {
+      const r = await fetch(`${CFG.paper}/summary.json?t=${Date.now()}`, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(15_000) });
+      if (r.ok) { const j = await r.json(); this.paperSum = { pnl_usd: j.pnl_usd ?? null, operaciones: j.operaciones ?? null }; this.paperErr = null; }
+      else this.paperErr = `paper ${r.status}`;
+    } catch (e) { this.paperErr = e.message; }
+    return this.paperSum;
+  }
 
-  async order(coin, isBuy, sz, px, { tif = "Ioc", reduceOnly = false, trigger = null } = {}) {
+  orderWire(coin, isBuy, sz, px, { tif = "Ioc", reduceOnly = false, trigger = null } = {}) {
     const m = this.meta.get(coin);
-    const o = { a: m.id, b: isBuy, p: formatPrice(String(px), m.szDec), s: formatSize(String(sz), m.szDec), r: reduceOnly, t: trigger ? { trigger: { isMarket: true, triggerPx: formatPrice(String(trigger.px), m.szDec), tpsl: trigger.tpsl } } : { limit: { tif } } };
-    const r = await this.ex.order({ orders: [o], grouping: "na" });
-    const st = r.response.data.statuses[0];
-    if (st?.error) throw new Error(st.error);
-    return st;
+    return { a: m.id, b: isBuy, p: formatPrice(String(px), m.szDec), s: formatSize(String(sz), m.szDec), r: reduceOnly, t: trigger ? { trigger: { isMarket: true, triggerPx: formatPrice(String(trigger.px), m.szDec), tpsl: trigger.tpsl } } : { limit: { tif } } };
   }
-  async protect(coin, sz, tp, sl, have = []) {
-    const hasTp = have.some((o) => o.reduceOnly && !o.isTrigger && o.side === "B");
-    const hasSl = have.some((o) => o.reduceOnly && o.isTrigger && o.side === "B");
-    if (!hasSl) await this.order(coin, true, sz, sl * 1.05, { reduceOnly: true, trigger: { px: sl, tpsl: "sl" } });
-    if (!hasTp) await this.order(coin, true, sz, tp, { tif: "Gtc", reduceOnly: true });
-    return { hasTp, hasSl };
+  /** Envía varias órdenes en UNA acción (B). Devuelve los statuses en el mismo orden. */
+  async batch(wires) {
+    if (!wires.length) return [];
+    const r = await this.ex.order({ orders: wires, grouping: "na" });
+    return r.response.data.statuses;
+  }
+  /** TP y SL de varias posiciones a la vez; si el tamaño de las órdenes no cuadra con la posición, las rehace. */
+  async protectAll(list) {
+    const wires = [], cancels = [];
+    for (const { coin, sz, tp, sl } of list) {
+      const have = (this.orders.get(coin) ?? []).filter((o) => o.reduceOnly && o.side === "B");
+      const tpO = have.filter((o) => !o.isTrigger), slO = have.filter((o) => o.isTrigger);
+      const ok = (os) => os.length && Math.abs(os.reduce((a, o) => a + Number(o.sz), 0) - sz) < 1e-9 * Math.max(1, sz) + 10 ** -(this.meta.get(coin).szDec + 1);
+      if (!ok(slO)) { for (const o of slO) cancels.push({ a: this.meta.get(coin).id, o: o.oid }); wires.push(this.orderWire(coin, true, sz, sl * 1.05, { reduceOnly: true, trigger: { px: sl, tpsl: "sl" } })); }
+      if (!ok(tpO)) { for (const o of tpO) cancels.push({ a: this.meta.get(coin).id, o: o.oid }); wires.push(this.orderWire(coin, true, sz, tp, { tif: "Gtc", reduceOnly: true })); }
+    }
+    if (!CFG.live) return 0;
+    if (cancels.length) await this.ex.cancel({ cancels }).catch((e) => log(`LIVE ERROR cancelar TP/SL: ${(e.message || String(e)).slice(0, 160)}`));
+    if (wires.length) {
+      const st = await this.batch(wires);
+      st.forEach((s, i) => { if (s?.error) log(`LIVE ERROR TP/SL ${[...this.meta].find(([, v]) => v.id === wires[i].a)?.[0]}: ${s.error}`); });
+      this.ordersAt = 0; // vuelve a leer las órdenes en la próxima vuelta
+    }
+    return wires.length;
   }
   async flatten(coin, szi, mids, why) {
     if (CFG.live) {
       const px = Number(mids[coin]);
-      await this.order(coin, szi < 0, Math.abs(szi), szi < 0 ? px * (1 + CFG.slip * 2) : px * (1 - CFG.slip * 2), { reduceOnly: true });
+      const [s] = await this.batch([this.orderWire(coin, szi < 0, Math.abs(szi), szi < 0 ? px * (1 + CFG.slip * 2) : px * (1 - CFG.slip * 2), { reduceOnly: true })]);
+      if (s?.error) throw new Error(s.error);
     }
-    this.closeMeta.set(coin, { why, t: Date.now() });
     log(`LIVE CIERRA A MERCADO ${coin} (${why})${CFG.live ? "" : " [simulado: TL_LIVE no es 1]"}`);
   }
-  async cancelAll(coin, orders) {
-    if (!CFG.live || !orders?.length) return;
-    await this.ex.cancel({ cancels: orders.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) });
+  /** Niveles TP/SL de una posición que ya existía (tras un reinicio): se recalculan con la vela de su señal. */
+  levelsFor(coin, entryT, entryPx) {
+    const c = this.candles[coin]; if (!c) return null;
+    const t = Math.floor(entryT / BAR) * BAR - BAR, i = idxOf(c, t);
+    if (i < N - 1) return null;
+    const { m, s } = stats(c, i), cl = c[i][4];
+    return { tp: cl + 1.25 * (m - cl), sl: entryPx + 4 * s };
   }
 
+  /** Cierre de vela (A + B + E): calcula las señales de la vela recién cerrada y entra en un solo envío. */
+  async onBarClose(T) {
+    const t0 = T - BAR; if (t0 <= this.lastBar) return; this.lastBar = t0;
+    if (CFG.stop || !this.meta) return;
+    const coins = this.coins();
+    const missing = coins.filter((c) => idxOf(this.candles[c] ?? [], t0) < 0 && (this.candles[c]?.length ?? 0) > 0 && this.candles[c].at(-1)[0] < t0);
+    const br = breadthAt(Object.fromEntries(coins.map((c) => [c, this.candles[c] ?? []])), t0);
+    const st = await this.read(true);
+    const sigs = [], skips = {};
+    for (const coin of coins) {
+      const c = this.candles[coin] ?? [], i = idxOf(c, t0);
+      if (i < 0) continue;
+      const e = Number(st.mids[coin]) || c[i][4];
+      const r = evalSignal(c, i, e, this.lev(coin), br);
+      if (!r) continue;
+      if (r.skip) { skips[r.skip] = (skips[r.skip] ?? 0) + 1; continue; }
+      if (st.pos.has(coin) || this.pending.has(coin)) { skips.ya_abierta = (skips.ya_abierta ?? 0) + 1; continue; }
+      sigs.push({ coin, ...r, cierre: c[i][4] });
+    }
+    this.exec.senales += sigs.length;
+    if (sigs.length || Object.keys(skips).length) log(`LIVE SENALES vela ${new Date(t0).toISOString().slice(11, 16)} UTC: ${sigs.map((s) => s.coin).join(",") || "ninguna"} · filtradas ${J(skips)} · amplitud ${br.tot ? ((100 * br.above) / br.tot).toFixed(1) : "?"} % (${br.tot} monedas)${missing.length ? ` · sin vela: ${missing.join(",")}` : ""}`);
+    if (!sigs.length) return;
+    let free = st.free; const usd = opUsd(st.account), plan = [];
+    for (const s of sigs) {
+      const m = this.meta.get(s.coin), lev = this.lev(s.coin);
+      const px = CFG.entry === "limit" ? s.cierre : Number(st.mids[s.coin]) * (1 - CFG.slip);
+      if (CFG.entry === "limit" && Number(st.mids[s.coin]) <= s.tp) { log(`LIVE OMITE ${s.coin}: el precio ya está en el TP`); continue; }
+      const sz = shortSize(usd, s.cierre, s.tp, m.szDec), need = (sz * s.cierre) / lev;
+      if (free < need * 1.02 + 0.5) { log(`LIVE OMITE ${s.coin}: sin margen (libre $${free.toFixed(2)}, hace falta $${need.toFixed(2)})`); continue; }
+      free -= need; plan.push({ ...s, sz, px, lev });
+    }
+    if (!plan.length) return;
+    if (!CFG.live) { for (const p of plan) log(`LIVE (simulado) ENTRARÍA ${p.coin} corto ${p.sz} a ${r6(p.px)} · TP ${r6(p.tp)} SL ${r6(p.sl)} · ${p.lev}x aislado`); return; }
+    for (const p of plan) { try { await this.setLev(p.coin); } catch (e) { log(`LIVE ERROR apalancamiento ${p.coin}: ${(e.message || String(e)).slice(0, 120)}`); } }
+    const wires = plan.map((p) => this.orderWire(p.coin, false, p.sz, p.px, { tif: CFG.entry === "limit" ? "Gtc" : "Ioc" }));
+    const sent = Date.now(); let statuses;
+    try { statuses = await this.batch(wires); } catch (e) { log(`LIVE ERROR entradas: ${(e.message || String(e)).slice(0, 200)}`); return; }
+    this.exec.enviadas += plan.length;
+    const filled = [];
+    plan.forEach((p, k) => {
+      const s = statuses[k];
+      this.levels.set(p.coin, { tp: p.tp, sl: p.sl, senal_t: p.senal_t, cierre: p.cierre });
+      if (s?.error) { log(`LIVE ERROR entrada ${p.coin}: ${s.error}`); return; }
+      if (s?.filled) filled.push({ p, sz: Number(s.filled.totalSz), px: Number(s.filled.avgPx), t: sent });
+      if (s?.resting || (s?.filled && Number(s.filled.totalSz) < p.sz - 1e-12)) this.pending.set(p.coin, { oid: s.resting?.oid ?? s.filled?.oid, p, until: sent + CFG.limitS * 1000, sent });
+      else if (s?.filled) this.logEntry(p, Number(s.filled.totalSz), Number(s.filled.avgPx), sent);
+    });
+    if (filled.length) await this.protectAll(filled.map((f) => ({ coin: f.p.coin, sz: f.sz, tp: f.p.tp, sl: f.p.sl }))).catch((e) => log(`LIVE ERROR TP/SL: ${e.message}`));
+  }
+  logEntry(p, sz, px, t) {
+    const desliz = r6((p.cierre / px - 1) * 100); // + = peor que el precio de la señal (corto), − = mejor
+    this.exec.llenadas++; this.exec.desliz.push(desliz); this.exec.espera.push((t - p.senal_t) / 1000);
+    log(`LIVE ENTRADA ${p.coin} ${J({ senal_t: p.senal_t, precio_senal: r6(p.cierre), entrada_live: px, desliz_pct: desliz, sz, nocional: r6(sz * px), tp: r6(p.tp), sl: r6(p.sl), lev: p.lev, retraso_s: Math.round((t - p.senal_t) / 1000), modo: CFG.entry })}`);
+  }
+  /** Entradas límite que siguen esperando (E): protege lo llenado y cancela al vencer. */
+  async checkPending(st) {
+    for (const [coin, q] of this.pending) {
+      const p = st.pos.get(coin), filledSz = p ? Math.abs(p.szi) : 0;
+      const resting = (st.orders.get(coin) ?? []).some((o) => o.oid === q.oid);
+      if (!resting || Date.now() >= q.until) {
+        if (resting && CFG.live) await this.ex.cancel({ cancels: [{ a: this.meta.get(coin).id, o: q.oid }] }).catch((e) => log(`LIVE ERROR cancelar entrada ${coin}: ${(e.message || String(e)).slice(0, 120)}`));
+        this.pending.delete(coin);
+        if (filledSz > 0) this.logEntry(q.p, filledSz, p.entry, this.lastFillT || Date.now());
+        else { this.exec.no_llenadas++; log(`LIVE OMITE ${coin}: la orden límite a ${r6(q.p.cierre)} no se llenó en ${CFG.limitS} s (el precio se fue hacia el TP)`); }
+      }
+    }
+  }
+
+  /** Vuelta normal (cada TL_EVERY_S): TP/SL presentes, órdenes huérfanas, entradas pendientes, resumen. */
   async tick() {
-    if (this.busy) return; this.busy = true;
-    try {
-      if (!this.meta) await this.loadMeta();
-      const st = await this.read();
-      let pp = null;
-      try { pp = await this.paper(); this.paperErr = null; this.notes.delete("paper"); } catch (e) { this.paperErr = e.message; this.once("paper", `LIVE ERROR paper no disponible: ${e.message} · no abre nada nuevo; TP y SL siguen en Hyperliquid`); }
-      const fills = await this.fills();
-      const trades = tradesFromFills(fills);
-      const now = Date.now();
-
-      // 1) parar todo
-      if (CFG.stop) { for (const [coin, p] of st.pos) { await this.cancelAll(coin, st.orders.get(coin)); await this.flatten(coin, p.szi, st.mids, "TL_STOP"); } }
-
-      // 2) posiciones vivas: TP/SL presentes; si el paper ya la cerró, cerrar
+    if (!this.meta) await this.loadMeta();
+    const st = await this.read();
+    const trades = tradesFromFills(await this.newFills());
+    if (CFG.stop) { for (const [coin, p] of st.pos) { await this.ex.cancel({ cancels: (st.orders.get(coin) ?? []).map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) }).catch(() => {}); await this.flatten(coin, p.szi, st.mids, "TL_STOP"); } }
+    if (this.pending.size) await this.checkPending(await this.read(true));
+    if (!CFG.stop && CFG.live) {
+      const prot = [];
       for (const [coin, p] of st.pos) {
-        const P = pp?.posiciones?.[coin];
-        if (pp && !P && !CFG.stop) {
-          // solo si trades.csv del paper trae el cierre de esta misma entrada (un paper reiniciando puede venir sin posiciones)
-          const lt = trades.find((t) => t.coin === coin && t.abierta);
-          const pt = await this.paperTrades().catch(() => []);
-          const closed = lt && pt.find((x) => x.moneda === coin && Number(x.entrada_t) <= lt.entrada_t && Number(x.entrada_t) >= lt.entrada_t - 20 * 60_000);
-          if (closed) { await this.cancelAll(coin, st.orders.get(coin)); await this.flatten(coin, p.szi, st.mids, `el paper cerró (${closed.motivo})`); }
-          else this.once(`pc:${coin}`, `LIVE ${coin}: el paper ya no la muestra pero su trades.csv no trae el cierre; la dejo con su TP y SL`);
+        let lv = this.levels.get(coin);
+        if (!lv) { const lt = trades.find((x) => x.coin === coin && x.abierta); lv = lt ? this.levelsFor(coin, lt.entrada_t, lt.val / lt.sz) : null; if (lv) this.levels.set(coin, lv); }
+        if (!lv) { this.once(`nolv:${coin}`, `LIVE ${coin}: sin niveles para TP/SL (sus órdenes en Hyperliquid se conservan)`); continue; }
+        prot.push({ coin, sz: Math.abs(p.szi), tp: lv.tp, sl: lv.sl });
+      }
+      const n = await this.protectAll(prot).catch((e) => { log(`LIVE ERROR TP/SL: ${e.message}`); return 0; });
+      if (n) log(`LIVE repuse ${n} órdenes de TP/SL`);
+      for (const [coin, os] of st.orders) {
+        if (this.pending.has(coin)) continue;
+        if (st.pos.has(coin)) {
+          // entrada límite que quedó viva sin seguimiento (p. ej. tras un reinicio): se cancela al pasar TL_LIMIT_S
+          const stale = os.filter((o) => !o.reduceOnly && Date.now() - Number(o.timestamp ?? 0) > CFG.limitS * 1000);
+          if (stale.length) { await this.ex.cancel({ cancels: stale.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) }).then(() => log(`LIVE ${coin}: cancelé ${stale.length} entrada(s) límite vencida(s)`)).catch(() => {}); this.ordersAt = 0; }
           continue;
         }
-        if (P && CFG.live && !CFG.stop) {
-          const r = await this.protect(coin, Math.abs(p.szi), P.tp, P.sl, st.orders.get(coin) ?? []).catch((e) => { log(`LIVE ERROR ${coin} TP/SL: ${e.message}`); return null; });
-          if (r && (!r.hasTp || !r.hasSl)) log(`LIVE ${coin}: repuse ${!r.hasTp ? "TP " : ""}${!r.hasSl ? "SL" : ""}`);
-        }
+        await this.ex.cancel({ cancels: os.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) }).then(() => log(`LIVE ${coin}: cancelé ${os.length} órdenes sin posición`)).catch((e) => log(`LIVE ERROR cancelar ${coin}: ${(e.message || String(e)).slice(0, 120)}`));
+        this.ordersAt = 0;
       }
-      // 3) órdenes huérfanas
-      for (const [coin, os] of st.orders) if (!st.pos.has(coin)) { await this.cancelAll(coin, os).catch((e) => log(`LIVE ERROR cancelar ${coin}: ${e.message}`)); if (CFG.live) log(`LIVE ${coin}: cancelé ${os.length} órdenes sin posición`); }
-
-      // 4) entradas nuevas del paper
-      if (pp && !CFG.stop) {
-        for (const [coin, P] of Object.entries(pp.posiciones ?? {})) {
-          const et = Number(P.entrada_t);
-          if (!(et >= CFG.startMs) || st.pos.has(coin)) continue;
-          if (trades.some((t) => t.coin === coin && t.entrada_t >= et)) continue; // ya entró (y quizá ya salió) por esta señal
-          const age = (now - et) / 60_000, key = `${coin}:${et}`;
-          if (age > CFG.maxLateMin) { this.once(`old:${key}`, `LIVE OMITE ${coin}: la señal del paper tiene ${age.toFixed(0)} min (máximo ${CFG.maxLateMin})`); continue; }
-          const m = this.meta.get(coin);
-          if (!m || m.delisted) { this.once(`nm:${key}`, `LIVE OMITE ${coin}: no está en Hyperliquid`); continue; }
-          const px = Number(st.mids[coin]), lev = Math.min(CFG.maxLev, m.maxLev);
-          if (!(px > 0)) continue;
-          const lt = lateOk(age, px, P);
-          if (!lt.ok) { this.once(`late:${key}`, `LIVE OMITE ${coin}: ${lt.why}`); continue; }
-          if (px >= P.sl || px <= P.tp) { this.once(`lv:${key}`, `LIVE OMITE ${coin}: el precio ${px} ya está fuera de TP ${r6(P.tp)} / SL ${r6(P.sl)}`); continue; }
-          const usd = opUsd(st.account);
-          const sz = sizeFor(usd, Math.min(px, Math.max(P.tp / (1 - CFG.slip), px * 0.9)), m.szDec, CFG.slip), need = (sz * px) / lev; // el TP (más abajo) también debe valer ≥ $10
-          if (st.free < need * 1.02 + 0.5) { this.once(`mg:${key}`, `LIVE OMITE ${coin}: sin margen (libre $${st.free.toFixed(2)}, hace falta $${need.toFixed(2)})`); continue; }
-          if (!CFG.live) { this.once(`sim:${key}`, `LIVE (simulado) ENTRARÍA ${coin} corto ${sz} a ~${px} · TP ${r6(P.tp)} SL ${r6(P.sl)} · ${lev}x aislado`); continue; }
-          try {
-            await this.ex.updateLeverage({ asset: m.id, isCross: false, leverage: lev });
-            const f = await this.order(coin, false, sz, px * (1 - CFG.slip));
-            if (!f?.filled) throw new Error(`sin ejecutar ${J(f).slice(0, 120)}`);
-            const fsz = Number(f.filled.totalSz), fpx = Number(f.filled.avgPx);
-            st.free -= (fsz * fpx) / lev;
-            await this.protect(coin, fsz, P.tp, P.sl, []);
-            log(`LIVE ENTRADA ${coin} ${J({ senal_t: Number(P.senal_t), entrada_t: et, entrada_paper: P.entrada, entrada_live: fpx, desliz_pct: r6((P.entrada / fpx - 1) * 100), sz: fsz, nocional: r6(fsz * fpx), tp: r6(P.tp), sl: r6(P.sl), lev, retraso_s: Math.round((now - et) / 1000), ...(lt.late ? { tardia: true, camino_tp_usado_pct: r6(lt.used * 100) } : {}) })}`);
-          } catch (e) { log(`LIVE ERROR entrada ${coin}: ${(e.message || String(e)).slice(0, 200)}`); }
-        }
-      }
-
-      // 5) cierres nuevos (de los fills) y resumen
-      this.state = await this.summarize(st, trades, pp);
-    } finally { this.busy = false; }
+    }
+    await this.updFunding();
+    this.state = await this.summarize(st, trades, await this.paperSummary());
   }
 
   async summarize(st, trades, pp) {
     const done = trades.filter((t) => !t.abierta);
-    this.logged ??= new Set();
-    let fundingByCoin = {};
-    try {
-      const fu = await this.info.userFunding({ user: this.me, startTime: CFG.startMs });
-      for (const x of fu ?? []) { const d = x.delta ?? x; fundingByCoin[d.coin] = (fundingByCoin[d.coin] ?? 0) + Number(d.usdc); }
-    } catch { fundingByCoin = {}; }
+    this.logged ??= new Set(this.loggedInit ? [] : done.map((t) => `${t.coin}:${t.entrada_t}`)); this.loggedInit = true;
     const rows = done.map((t) => {
-      const ent = t.val / t.sz, sal = t.cval / t.cerr, fund = 0; // el funding se suma por moneda en el total
-      const net = t.pnl - t.fees, margin = (t.sz * ent) / Math.min(CFG.maxLev, this.meta.get(t.coin)?.maxLev ?? 3);
-      const cm = this.closeMeta.get(t.coin);
-      const motivo = t.liq ? "liquidacion" : cm && t.salida_t >= cm.t - 60_000 ? "mercado" : sal > ent ? "sl" : "tp";
-      return { moneda: t.coin, entrada_t: t.entrada_t, salida_t: t.salida_t, entrada: r6(ent), salida: r6(sal), sz: t.sz, motivo, comisiones_usd: r6(t.fees), pnl_usd: r6(net), neto_pct: r6((net / margin) * 100), funding_usd: fund };
+      const ent = t.val / t.sz, sal = t.cval / t.cerr;
+      const net = t.pnl - t.fees, margin = (t.sz * ent) / this.lev(t.coin);
+      const motivo = t.liq ? "liquidacion" : sal > ent ? "sl" : "tp";
+      return { moneda: t.coin, entrada_t: t.entrada_t, salida_t: t.salida_t, entrada: r6(ent), salida: r6(sal), sz: t.sz, motivo, comisiones_usd: r6(t.fees), pnl_usd: r6(net), neto_pct: r6((net / margin) * 100), funding_usd: 0 };
     });
     for (const r of rows) { const k = `${r.moneda}:${r.entrada_t}`; if (!this.logged.has(k)) { this.logged.add(k); log(`LIVE CIERRE ${r.moneda} ${r.motivo} TRADE ${J(r)}`); } }
-    const funding = Object.values(fundingByCoin).reduce((a, b) => a + b, 0);
-    const pnl = rows.reduce((a, r) => a + r.pnl_usd, 0) + funding;
+    const pnl = rows.reduce((a, r) => a + r.pnl_usd, 0) + this.funding;
     const wins = rows.filter((r) => r.pnl_usd > 0).length;
     let upnl = 0; for (const p of st.pos.values()) upnl += p.upnl;
     this.maxOpen = Math.max(this.maxOpen ?? 0, st.pos.size); this.maxUsed = Math.max(this.maxUsed ?? 0, st.used);
+    this.e429 = this.e429.filter((x) => Date.now() - x < 3600_000);
+    const avg = (a) => (a.length ? r6(a.reduce((x, y) => x + y, 0) / a.length) : null);
     const s = {
-      estrategia: `LIVE TECHO LENTO v2 (copia las señales del paper; margen aislado, ${CFG.usdPct > 0 ? `${r6(CFG.usdPct * 100)} % de la cuenta por operación (mín. $${CFG.usd})` : `$${CFG.usd} por operación`})`, usd_por_operacion: r6(opUsd(st.account)), live: CFG.live, stop: CFG.stop, wallet: this.me,
+      estrategia: `LIVE TECHO LENTO v3 (señal propia al cierre de la vela de 15 min, mismas reglas que el paper; entrada ${CFG.entry === "limit" ? `límite al precio de la señal (${CFG.limitS} s)` : "a mercado"}; margen aislado, ${CFG.usdPct > 0 ? `${r6(CFG.usdPct * 100)} % de la cuenta por operación (mín. $${CFG.usd})` : `$${CFG.usd} por operación`})`,
+      usd_por_operacion: r6(opUsd(st.account)), live: CFG.live, stop: CFG.stop, wallet: this.me,
       inicio: CFG.startMs, ahora: Date.now(), operaciones: rows.length, aciertos_pct: rows.length ? r6((wins / rows.length) * 100) : 0,
-      neto_promedio_pct: rows.length ? r6(rows.reduce((a, r) => a + r.neto_pct, 0) / rows.length) : 0, pnl_usd: r6(pnl), funding_usd: r6(funding),
+      neto_promedio_pct: rows.length ? r6(rows.reduce((a, r) => a + r.neto_pct, 0) / rows.length) : 0, pnl_usd: r6(pnl), funding_usd: r6(this.funding),
       liquidaciones: rows.filter((r) => r.motivo === "liquidacion").length, abiertas: st.pos.size, max_abiertas: this.maxOpen, margen_usado_usd: r6(st.used), margen_max_usd: r6(this.maxUsed),
       no_realizado_usd: r6(upnl), cuenta_usd: r6(st.account), libre_usd: r6(st.free), modo_cuenta: st.mode ?? null, paper_ok: !this.paperErr, paper_error: this.paperErr ?? null,
       paper_pnl_usd: pp?.pnl_usd ?? null, paper_operaciones: pp?.operaciones ?? null,
-      posiciones: Object.fromEntries([...st.pos].map(([c, p]) => [c, { ...p, ordenes: (st.orders.get(c) ?? []).map((o) => `${o.isTrigger ? "SL" : "TP"} ${o.triggerPx && o.isTrigger ? o.triggerPx : o.limitPx}`) }])),
+      senal: "propia", velas_ws: this.wsOk, ejecucion: { senales: this.exec.senales, enviadas: this.exec.enviadas, llenadas: this.exec.llenadas, no_llenadas: this.exec.no_llenadas, desliz_prom_pct: avg(this.exec.desliz), retraso_prom_s: avg(this.exec.espera), pendientes: this.pending.size, desde: this.started },
+      errores_429_hora: this.e429.length,
+      posiciones: Object.fromEntries([...st.pos].map(([c, p]) => [c, { ...p, ...(this.levels.get(c) ?? {}), ordenes: (st.orders.get(c) ?? []).map((o) => `${o.isTrigger ? "SL" : o.reduceOnly ? "TP" : "ENTRADA"} ${o.triggerPx && o.isTrigger ? o.triggerPx : o.limitPx}`) }])),
       trades: rows,
     };
     if (Date.now() - this.lastSummary > 3600_000) { this.lastSummary = Date.now(); const { trades: _t, posiciones: _p, ...short } = s; log(`LIVE RESUMEN ${J(short)}`); }
     return s;
   }
+
+  /** Programa el cierre de cada vela de 15 min (+ TL_CLOSE_DELAY_MS). */
+  scheduleBars() {
+    const next = (Math.floor(Date.now() / BAR) + 1) * BAR;
+    setTimeout(() => {
+      this.run(() => this.onBarClose(next)).catch((e) => log(`LIVE ERROR cierre de vela: ${(e.message || String(e)).slice(0, 220)}`));
+      this.scheduleBars();
+    }, next - Date.now() + CFG.closeDelayMs);
+  }
+  /** Rellena huecos de velas (p. ej. tras una reconexión del WebSocket) poco a poco. */
+  async fillGaps() {
+    const t0 = Math.floor(Date.now() / BAR) * BAR - BAR, stale = [];
+    for (const c of this.coins()) { const x = this.candles[c] ?? []; if (x.length < N + 2 || (x.at(-1)?.[0] ?? 0) < t0 - BAR) stale.push(c); }
+    if (stale.length) await this.loadCandles(stale.slice(0, 10), 1500);
+  }
 }
 
 if (process.argv[1]?.endsWith("techolive.mjs")) {
   const L = new Live();
-  log(`LIVE ARRANQUE ${J({ wallet: L.me, ...CFG })}`);
-  const go = () => L.tick().catch((e) => log(`LIVE ERROR ${(e.message || String(e)).slice(0, 220)}`));
-  go(); setInterval(go, CFG.everyS * 1000);
+  L.started = Date.now();
+  log(`LIVE ARRANQUE ${J({ wallet: L.me, ...CFG, version: "v3 señal propia" })}`);
+  (async () => {
+    for (;;) { try { await L.loadMeta(); break; } catch (e) { log(`LIVE ERROR meta: ${e.message}`); await sleep(15_000); } }
+    await L.loadCandles();
+    try { await L.startWs(); } catch (e) { log(`LIVE ERROR WebSocket: ${(e.message || String(e)).slice(0, 200)} · uso REST cada vela`); }
+    L.scheduleBars();
+    const go = () => L.run(() => L.tick()).catch((e) => log(`LIVE ERROR ${(e.message || String(e)).slice(0, 220)}`));
+    go(); setInterval(go, CFG.everyS * 1000);
+    setInterval(() => L.run(() => L.fillGaps()).catch(() => {}), 5 * 60_000);
+    L.presetLev().catch(() => {});
+  })();
+  const http = await import("node:http");
   http.createServer((req, res) => {
-    const s = L.state;
     if (req.url.startsWith("/trades.csv")) {
-      const cols = ["moneda", "entrada_t", "salida_t", "entrada", "salida", "sz", "motivo", "comisiones_usd", "pnl_usd", "neto_pct"];
-      res.writeHead(200, { "content-type": "text/csv; charset=utf-8", "cache-control": "no-store" });
-      return res.end([cols.join(","), ...(s?.trades ?? []).map((r) => cols.map((c) => r[c]).join(","))].join("\n"));
-    }
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-    res.end(JSON.stringify(s ?? { wallet: L.me, estado: "arrancando" }));
+      const rows = L.state?.trades ?? [], cols = ["moneda", "entrada_t", "salida_t", "entrada", "salida", "sz", "motivo", "comisiones_usd", "pnl_usd", "neto_pct", "funding_usd"];
+      res.writeHead(200, { "content-type": "text/csv; charset=utf-8" }); res.end([cols.join(","), ...rows.map((r) => cols.map((c) => r[c]).join(","))].join("\n") + "\n");
+    } else { res.writeHead(200, { "content-type": "application/json; charset=utf-8" }); res.end(J(L.state ?? {})); }
   }).listen(Number(process.env.PORT || 8080));
 }
