@@ -51,6 +51,7 @@ now += 60_000; await B.tick();
 assert.equal(B.s.tandas.length, 1); assert.equal(B.s.tandas[0].coins.length, 13); assert.equal(B.s.tandas[0].coins[0], "C89");
 assert.equal(B.s.lots.filter((l) => l.open).length, 26);
 assert.ok(Math.abs(pos.L.C89.szi * 10 - 156.25 / 13) < 0.1 && pos.S.C89.szi < 0);
+for (const c of B.s.tandas[0].coins) assert.equal(pos.S[c].szi, -pos.L[c].szi, `${c}: short y long del mismo tamaño`);
 // 3) C89 sube 6 % y baja: el long cierra por trailing en ganancia; el short sigue
 px.C89 = 10.6; now += 60_000; await B.tick();
 px.C89 = 10.25; now += 60_000; await B.tick();

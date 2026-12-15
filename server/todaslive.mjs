@@ -37,7 +37,7 @@ export const CFG = {
   holdH: Number(E("HOLD_H", "96")),
   entryHour: Number(E("ENTRY_HOUR_UTC", "14")),
   topPct: Number(E("TOP_PCT", "0.30")),
-  minLeg: Number(E("MIN_LEG_USD", "12")),
+  minLeg: Number(E("MIN_LEG_USD", "11.9")),
   maxCoins: Number(E("MAX_COINS", "0")), // 0 = sin tope (el máximo que permita la cuenta)
   slip: Number(E("SLIP", "0.01")),
   everyS: Math.max(5, Number(E("EVERY_S", "15"))),
@@ -194,9 +194,9 @@ export class Todas {
     log(`TODAS ${w}: pasé $${a.spotFree.toFixed(2)} de spot a perp`);
   }
 
-  async openLeg(w, coin, side, usd, mids) {
+  async openLeg(w, coin, side, usd, mids, fixedSz = null) {
     const m = this.meta.get(coin), px = Number(mids[coin]);
-    const sz = sizeUp(usd, px, m.szDec);
+    const sz = fixedSz ?? sizeUp(usd, px, m.szDec); // el short lleva exactamente el tamaño del long (mismo nocional, sin redondeo extra)
     if (!CFG.live) return { sz, px, sim: true };
     await this.setLev(w, coin);
     return this.order(w, coin, side > 0, sz, side > 0 ? px * (1 + CFG.slip) : px * (1 - CFG.slip));
@@ -209,7 +209,7 @@ export class Todas {
     let a = null, b = null;
     try { a = await this.openLeg("L", coin, 1, usd, mids); } catch (e) { log(`TODAS ERROR entrada ${coin} L: ${e.message}`); }
     if (!(a?.sz > 0)) { this.s.omitidas++; log(`TODAS OMITE ${coin}: el long no entró`); return false; }
-    try { b = await this.openLeg("S", coin, -1, a.sz * a.px, mids); } catch (e) { log(`TODAS ERROR entrada ${coin} S: ${e.message}`); }
+    try { b = await this.openLeg("S", coin, -1, a.sz * a.px, mids, a.sz); } catch (e) { log(`TODAS ERROR entrada ${coin} S: ${e.message}`); }
     if (!(b?.sz > 0)) {
       this.s.omitidas++; log(`TODAS OMITE ${coin}: el short no entró; cierro el long`);
       if (CFG.live) await this.order("L", coin, false, a.sz, Number(mids[coin]) * (1 - 2 * CFG.slip), true).catch((e) => log(`TODAS ERROR cerrar long suelto ${coin}: ${e.message}`));
