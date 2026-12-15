@@ -6,7 +6,7 @@ import fs from "node:fs";
 import { ethers } from "ethers";
 import { NeutralLp, token0Share } from "../server/neutrallp.mjs";
 import { NeutralLp2 } from "../server/neutrallp2.mjs";
-import { NeutralLp3, sizing3 } from "../server/neutrallp3.mjs";
+import { NeutralLp3, sizing3, depositPlan3 } from "../server/neutrallp3.mjs";
 import { rangeTicks } from "../server/revertloan.mjs";
 const near = (a, b, t = 1e-6) => assert.ok(Math.abs(a - b) <= t * Math.max(1, Math.abs(b)), `${a} ≉ ${b}`);
 const eth = 1634, btc = 58870, px = eth / btc / 1e10, sqrtP = Math.sqrt(px), tick = Math.round(Math.log(px) / Math.log(1.0001));
@@ -27,7 +27,7 @@ function world(wallet, { s3 = {}, r3 = {}, addTo = "arcadia", simFails = false }
   a3.s = { runs: {}, tokenId: "333", events: [], actions: 0, recenters: 1, transfers: 0, deleverages: 0, manager: mgr3, account: "0x00000000000000000000000000000000000000ac", openedAt: Date.now() - 2 * 86400_000, entry: { usd: 50 }, ...s3 };
   a3.note = async (m) => { notes.push(`a: ${m}`); }; a3.save = async () => {}; a3.c = c;
   a3.send = async (step, tx) => { if (simFails && tx.to === mgr3) throw new Error("execution reverted"); sent.push({ who: "a", step, tx }); if (tx.to === mgr3) { const [ar] = M3.decodeFunctionData("rebuild", tx.data); bal[me] -= Number(ar.usdcIn) / 1e6; } return rc; };
-  const rA = { pr, pos, btc, lp: 128.82, debt: debtSat, feesUsd: 0.23, equity: 50.3, inRange: true, h: { arc: 1.188, arcOpen: 1.052, xlend: 1.092 }, net: { eth: -8, btc: 8 }, ...r3 };
+  const rA = { pr, pos, btc, lp: 128.82, debt: debtSat, feesUsd: 0.23, equity: 50.3, inRange: true, h: { arc: 1.188, arcOpen: 1.052, xlend: 1.092 }, net: { eth: -8, btc: 8 }, arcUsed: Number(debtSat), arcLiq: Number(debtSat) * 1.188, aB: BigInt(Math.round(30 / btc * 1e8)), ...r3 };
   a3.read = async () => rA;
   const e = new NeutralLp2({ executor: { mode: "live", wallet: { address: me } }, provider: null, store: null, diag: async () => {}, peer: o, arcadia: () => a3 });
   e.s = { runs: {}, tokenId: "222", events: [], actions: 0, recenters: 0, transfers: 0, deleverages: 0, manager: mgr2, canCompound: true, managerVer: "nlm-v2.2", openedAt: Date.now() - 4 * 86400_000, entry: { usd: 963.96 }, base: { equity: 963.96, feesTotal: 0 }, addAt: Date.now() - 25 * 3600_000, addOwedUsd: 0 };

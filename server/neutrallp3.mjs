@@ -77,6 +77,36 @@ export function sizing3(C, w0, k = 0.78, hx = 1.09, ltU = NLP3.LT_USDC, ltB = NL
   const V = ltU * C / den;
   return { V, W: w0 * V, E: (k - (1 - w0)) * V, D: k * V, lev: V / C };
 }
+/** Depósito de C USD sobre el mismo NFT (Jose 2026-12-14: "esto es inaceptable, arréglalo a como de lugar"). sizing3 exige
+ *  w0 > 1 − k: con el LP cargado a cbBTC (w0 < 0.22; los ensayos del 13 y 14 dic dieron w0 entre 0.000 y 0.066) el cbBTC
+ *  del LP nuevo pasaba de k·V y el depósito era "tamaño imposible" aunque la posición estuviera en rango. Aquí:
+ *    · mismo tramo que sizing3 (deuda Arcadia = k·V, XLend en hx sobre el tramo), pero E puede ser negativo: el cbBTC que
+ *      falta para el LP sale del colateral cbBTC de XLend (withdrawBtc del contrato) en vez de pedirse de más a Arcadia;
+ *    · E nunca saca más de `keep` × el cbBTC de XLend; si no alcanza, V baja hasta que XLend quede en hx con ese E;
+ *    · Arcadia nunca queda bajo min(g, su salud actual) y, con w0 < 1 − k, el LP nuevo no pasa del de w0 = 1 − k (V se recorta);
+ *    · si no cabe LP nuevo (w0 en un extremo o V < $1), el USDC entra igual a XLend como colateral (usdcOnly): el depósito
+ *      nunca se pierde y sube la salud de XLend.
+ *  El neto no cambia: el WETH del LP nuevo = deuda WETH nueva y todo el cbBTC del LP sale de Arcadia o del colateral de XLend.
+ *  Montos en USD; arcLiq / arcUsed / lp en USD. { ok, V, W, E, dD, arcAfter, hxTranche, usdcOnly, why? }. */
+export function depositPlan3(C, w0, { aBusd = 0, arcLiq, arcUsed, lp }, { k = 0.78, hx = 1.09, g = 1.18, ltU = NLP3.LT_USDC, ltB = NLP3.LT_BTC, keep = 0.9, minV = 1 } = {}) {
+  if (!(C > 0)) return { ok: false, why: "sin capital" };
+  const arcNow = arcUsed > 0 ? arcLiq / arcUsed : Infinity;
+  const usdcOnly = (why) => ({ ok: true, usdcOnly: true, why, V: 0, W: 0, E: 0, dD: 0, lev: 0, arcAfter: arcNow, hxTranche: Infinity });
+  if (!(w0 > 0.005 && w0 < 0.995)) return usdcOnly(`el LP está casi todo en un token (w0 ${Number(w0).toFixed(3)})`);
+  const e = k - (1 - w0), Bmax = Math.max(0, keep * aBusd);
+  const Eof = (v) => Math.max(-Bmax, e * v);
+  const denA = hx * w0 - ltB * e;
+  let V = denA > 0 ? ltU * C / denA : 20 * C;
+  if (e * V < -Bmax) V = Math.max(0, (ltU * C - ltB * Bmax) / (hx * w0)); // el cbBTC de XLend no alcanza: tramo más chico
+  // con w0 < 1 − k XLend permitiría mucho más: el LP nuevo no pasa del de w0 = 1 − k (≈ 3.5 × C; centrado ≈ 2.6 × C)
+  if (e < 0) V = Math.min(V, ltU * C / (hx * (1 - k)));
+  const gEff = Math.min(g, arcNow);
+  const arcAfter = (v) => { const u = arcUsed + (1 - w0) * v + Eof(v); return u > 0 ? (arcLiq * (lp + v) / lp) / u : Infinity; };
+  if (lp > 0 && arcAfter(V) < gEff) { let lo = 0, hi = V; for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (arcAfter(m) >= gEff) lo = m; else hi = m; } V = lo; }
+  if (!(V >= minV)) return usdcOnly(`no cabe LP nuevo sin bajar las saludes (w0 ${w0.toFixed(3)}, cbBTC en XLend $${aBusd.toFixed(2)})`);
+  const E = Eof(V), W = w0 * V, dD = (1 - w0) * V + E;
+  return { ok: true, usdcOnly: false, V, W, E, dD, lev: V / C, arcAfter: arcAfter(V), hxTranche: W > 0 ? (ltU * C + ltB * E) / W : Infinity };
+}
 /** Exposición neta en USD: LP − deuda WETH (ETH) y LP + colateral cbBTC − deuda Arcadia (BTC). Montos crudos. */
 export function netExposure3({ a0, a1, dW, aB, debt, eth, btc }) {
   const ethN = (a0 - dW) / 1e18 * eth, btcN = (a1 + aB - debt) / 1e8 * btc;
@@ -493,16 +523,30 @@ export class NeutralLp3 {
   }
 
   /** Núcleo del depósito de C USD (USDC de la wallet): mismas proporciones que la apertura, sobre el mismo NFT. true = hecho. */
+  /** Plan y argumentos del rebuild de un depósito de C USD contra el estado leído (depositPlan3). */
+  depositArgs(r, C) {
+    const cfg = this.cfg, w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper));
+    const usd = (sat) => Number(sat) / 1e8 * r.btc;
+    const z = depositPlan3(C, w0, { aBusd: usd(r.aB ?? 0n), arcLiq: usd(r.arcLiq ?? 0), arcUsed: usd(r.arcUsed ?? 0), lp: r.lp }, { k: cfg.k, hx: cfg.xlendTarget, g: Math.max(cfg.arcTarget, cfg.arcTrigger + 0.04) });
+    if (!z.ok) throw new Error(`depósito sin plan: ${z.why}`);
+    const usdcIn = BigInt(Math.floor(C * 1e6)), base = r.debt * 1003n / 1000n;
+    const flash = base + BigInt(Math.floor(((1 - w0) * z.V + Math.max(0, z.E)) / r.btc * 1e8 * 1.02)) + 10n;
+    const args = this.args({
+      usdcIn,
+      borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)),
+      supplyBtc: z.E > 0 ? BigInt(Math.floor(z.E / r.btc * 1e8)) : 0n,
+      withdrawBtc: z.E < 0 ? BigInt(Math.floor(-z.E / r.btc * 1e8)) : 0n,
+    });
+    const text = z.usdcOnly ? `solo USDC a XLend (${z.why})` : `LP +$${z.V.toFixed(2)} · deuda WETH +$${z.W.toFixed(2)} · cbBTC ${z.E >= 0 ? "a" : "de"} XLend ${z.E >= 0 ? "+" : "−"}$${Math.abs(z.E).toFixed(2)} · deuda Arcadia +$${z.dD.toFixed(2)} · salud Arcadia después ≈ ${z.arcAfter.toFixed(3)} · w0 ${w0.toFixed(3)}`;
+    return { w0, z, usdcIn, base, flash, args, text };
+  }
+
   async addUsdc(r, C) {
-    const cfg = this.cfg;
     try {
-      const w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper));
-      const z = sizing3(C, w0, cfg.k, cfg.xlendTarget);
-      const usdcIn = BigInt(Math.floor(C * 1e6));
+      const { z, usdcIn, flash, args, text } = this.depositArgs(r, C);
       if ((await this.c(NLP.USDC).allowance(this.me, this.s.manager)) < usdcIn) await this.send("approve USDC → NeutralLpManagerV3", { to: NLP.USDC, data: I.encodeFunctionData("approve", [this.s.manager, usdcIn]) });
-      const flash = r.debt * 1003n / 1000n + BigInt(Math.floor(z.D / r.btc * 1e8 * 1.01));
-      const tx = this.mgr("rebuild", [this.args({ usdcIn, borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)), supplyBtc: BigInt(Math.floor(z.E / r.btc * 1e8)) }), flash]);
-      const rc = await this.send(`depósito de $${C.toFixed(2)} → LP +$${z.V.toFixed(2)}`, tx);
+      const tx = this.mgr("rebuild", [args, flash]);
+      const rc = await this.send(`depósito de $${C.toFixed(2)} → ${z.usdcOnly ? "solo USDC a XLend" : `LP +$${z.V.toFixed(2)}`} (${text})`, tx);
       recordCollected(this.s, { from: this.s.tokenId, rc, eth: r.pr.eth, btc: r.btc });
       trackCapital(this.s);
       this.s.addAt = Date.now(); this.s.deposits = (this.s.deposits ?? 0) + 1; this.s.depositedUsd = (this.s.depositedUsd ?? 0) + C;
@@ -572,9 +616,7 @@ export class NeutralLp3 {
       return `${msg}${dec ? ` · ${dec}` : ""}`;
     };
     try {
-      const cfg = this.cfg, w0 = token0Share(r.pr.sqrtP, Number(r.pos.tickLower), Number(r.pos.tickUpper)), z = sizing3(C, w0, cfg.k, cfg.xlendTarget);
-      const usdcIn = BigInt(Math.floor(C * 1e6)), base = r.debt * 1003n / 1000n, flash = base + BigInt(Math.floor(z.D / r.btc * 1e8 * 1.01));
-      const full = this.args({ usdcIn, borrowWeth: BigInt(Math.floor(z.W / r.pr.eth * 1e18)), supplyBtc: BigInt(Math.floor(z.E / r.btc * 1e8)) });
+      const { usdcIn, base, flash, args: full, text } = this.depositArgs(r, C);
       const A = ethers.AbiCoder.defaultAbiCoder(), k = ethers.keccak256, v = ethers.zeroPadValue(ethers.toBeHex(usdcIn * 2n), 32);
       const balSlot = k(A.encode(["address", "uint256"], [this.me, 9])), alSlot = k(A.encode(["address", "bytes32"], [this.s.manager, k(A.encode(["address", "uint256"], [this.me, 10]))]));
       const ov = { [NLP.USDC]: { stateDiff: { [balSlot]: v, [alSlot]: v } } };
@@ -583,7 +625,7 @@ export class NeutralLp3 {
       if (al < usdcIn || bal < usdcIn) { await this.note(`ensayo del depósito de $${C}: no disponible (el state override no se aplicó: permiso ${al}, saldo ${bal})`); return null; }
       try {
         await call(this.mgr("rebuild", [full, flash]), ov);
-        await this.note(`ensayo del depósito de $${C}: SIMULA BIEN contra el estado real (LP +$${z.V.toFixed(2)} · deuda WETH +$${z.W.toFixed(2)} · cbBTC a XLend +$${z.E.toFixed(2)} · deuda Arcadia +$${z.D.toFixed(2)}) · no se envió nada`);
+        await this.note(`ensayo del depósito de $${C}: SIMULA BIEN contra el estado real (${text}) · no se envió nada`);
         return true;
       } catch (e) {
         const parts = [];
