@@ -434,6 +434,68 @@ class H(BaseHTTPRequestHandler):
 
 threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), H).serve_forever(), daemon=True).start()
 
+
+# ---------- envío único a otra cuenta (Jose 2026-12-14: "mover los 250 dólares del préstamo" a la cartera de entrar en todas) ----------
+ENVIAR_USD = float(os.environ.get("ENVIAR_USD", "0") or 0)
+ENVIAR_A = (os.environ.get("ENVIAR_A", "") or "").strip()
+ENVIAR_ID = (os.environ.get("ENVIAR_ID", "") or "").strip()
+USDC_TOKEN = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054"
+_env_aviso = [0]
+
+
+def enviar_unico(acc):
+    """Manda ENVIAR_USD a ENVIAR_A una sola vez por ENVIAR_ID. Espera a tener margen libre ≥ monto + $20. Nunca dos veces:
+    marca el intento antes de enviar y, si un intento quedó sin respuesta, lo da por hecho solo si el ledger trae el envío."""
+    if not (ENVIAR_USD > 0 and ENVIAR_A and ENVIAR_ID):
+        return
+    E = st.setdefault("envios", {})
+    r = E.get(ENVIAR_ID, {})
+    if r.get("hecho"):
+        return
+    if not (ENVIAR_A.startswith("0x") and len(ENVIAR_A) == 42) or ENVIAR_A.lower() == ME_L:
+        if time.time() - _env_aviso[0] > 3600:
+            _env_aviso[0] = time.time()
+            log(f"ERROR ENVIO {ENVIAR_ID}: destino inválido {ENVIAR_A}")
+        return
+    if r.get("intento"):
+        refresh_ledger(force=True)
+        hit = [m for m in st.get("ledger", {}).get("movs", []) if (m.get("para") or "") == ENVIAR_A.lower() and m["t"] >= r["intento"] - 60_000 and abs(-m["usd"] - ENVIAR_USD) < 0.05]
+        if hit:
+            E[ENVIAR_ID] = {**r, "hecho": hit[0]["t"], "hash": hit[0]["hash"]}
+            save()
+            log(f"ENVIO HECHO ${ENVIAR_USD:.2f} a {ENVIAR_A} ({ENVIAR_ID}; confirmado en el ledger)")
+            return
+        if time.time() * 1000 - r["intento"] < 600_000:
+            return  # el ledger puede tardar: espera 10 min antes de reintentar
+    if acc["free"] < ENVIAR_USD + 20:
+        if time.time() - _env_aviso[0] > 3600:
+            _env_aviso[0] = time.time()
+            log(f"ENVIO {ENVIAR_ID} esperando margen libre: ${acc['free']:.2f} (hace falta ${ENVIAR_USD + 20:.2f})")
+        return
+    try:
+        dmode = retry(info.post, "/info", {"type": "userAbstraction", "user": ENVIAR_A})
+    except Exception:
+        dmode = None
+    uni = lambda m: m in ("unifiedAccount", "portfolioMargin")
+    E[ENVIAR_ID] = {"intento": int(time.time() * 1000), "monto": ENVIAR_USD, "a": ENVIAR_A}
+    save()
+    amt = round(ENVIAR_USD, 2)
+    if uni(acc.get("mode")):
+        resp = exchange().send_asset(ENVIAR_A, "spot", "spot" if uni(dmode) else "", USDC_TOKEN, amt)
+        how = f"sendAsset spot→{'spot' if uni(dmode) else 'perp'}"
+    else:
+        resp = exchange().usd_transfer(amt, ENVIAR_A)
+        how = "usdSend"
+    if isinstance(resp, dict) and resp.get("status") == "ok":
+        E[ENVIAR_ID] = {**E[ENVIAR_ID], "hecho": int(time.time() * 1000), "como": how}
+        save()
+        log(f"ENVIO HECHO ${amt:.2f} a {ENVIAR_A} ({ENVIAR_ID}; {how}; destino {dmode})")
+        refresh_ledger(force=True)
+    else:
+        E.pop(ENVIAR_ID, None)  # rechazado: no salió nada, se reintenta
+        save()
+        log(f"ERROR ENVIO {ENVIAR_ID}: {json.dumps(resp)[:200]}")
+
 log(f"ARRANQUE live-bb7 cuenta {ME} · ${NOTIONAL}{f' mín · {NOTIONAL_PCT*100:.3f} % de la cuenta' if NOTIONAL_PCT > 0 else ''} a {LEV}x · máx {MAX_OPEN} · entradas {'sí' if ENTRIES and not CLOSE_ALL else 'NO'} · lotes guardados {len(st['lots'])}")
 
 last_sum, last_wait = 0, 0
@@ -457,6 +519,13 @@ while True:
                 log(f"ERROR ledger: {e}")
             st["pico_usd"] = max(st["pico_usd"] or eq, eq)
             st["peor_caida_usd"] = min(st["peor_caida_usd"], eq - st["pico_usd"])
+        if st["capital_base"]:
+            try:
+                enviar_unico(acc)
+            except Exception as e:
+                log(f"ERROR ENVIO {ENVIAR_ID}: {e}")
+            acc = account()
+            eq = acc["equity"]
         mids = retry(info.all_mids)
         manage(acc, mids)
 

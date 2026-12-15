@@ -158,7 +158,7 @@ export class NeutralLp2 {
       addMinUsd: Number(process.env.NLP2_ADD_MIN_USD ?? 20), // si la wallet tiene menos que el depósito completo, mete lo que haya desde este mínimo
       addWaitH: Number(process.env.NLP2_ADD_WAIT_H ?? 4), // cuánto espera el depósito a que el fondeo complete el objetivo
       addOwedMaxUsd: Number(process.env.NLP2_ADD_OWED_MAX_USD ?? process.env.NLP2_ADD_USD ?? 0), // tope de lo que se arrastra de días anteriores
-      addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original", "arcadia", "beefy-op", "techo-lento" o "bb7" (lives, 2026-12-10) (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
+      addTo: String(process.env.NLP_ADD_TO ?? "espejo").trim().toLowerCase(), // a cuál va el depósito del día: "espejo", "original", "arcadia", "beefy-op", "techo-lento", "bb7" (lives, 2026-12-10) o "todas" (2026-12-14) (regla de Jose 2026-11-17: a la que vaya ganando; arcadia desde 2026-11-30)
       addFrom: String(process.env.NLP_ADD_FROM ?? "").trim().toLowerCase(), // de dónde sale el dinero del depósito del día: "" = wallet y fondeo; "arcadia" = se retira de la arcadia (Jose 2026-12-09)
       newManager: process.env.NLP2_NEW_MANAGER || null, // etiqueta: sin posición abierta, despliega el contrato de esta versión
     };
@@ -455,7 +455,7 @@ export class NeutralLp2 {
       return false;
     }
     // depósito del día dirigido a la original, a la arcadia o a la beefy-op: mismo calendario, mismo fondeo y misma cuenta de lo que queda debiendo
-    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op" || cfg.addTo === "techo-lento" || cfg.addTo === "bb7") {
+    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op" || cfg.addTo === "techo-lento" || cfg.addTo === "bb7" || cfg.addTo === "todas") {
       const done = await this.addToPeer(target, inWallet, cfg.addTo);
       if (done !== null) return done;
     }
@@ -521,7 +521,7 @@ export class NeutralLp2 {
   /** Manda el depósito del día a la original, a la arcadia o a la beefy-op (`who`). true = hecho; false = pospuesto (reintenta); null = esa
    *  posición no puede recibir (contrato anterior o sin posición) y el depósito entra a la espejo, con aviso. */
   async addToPeer(target, inWallet, who = "original") {
-    const live = who === "techo-lento" || who === "bb7";
+    const live = who === "techo-lento" || who === "bb7" || who === "todas";
     const cfg = this.cfg, now = Date.now(), p = live ? this.livePeer(who) : who === "arcadia" ? this.arcadia : who === "beefy-op" ? this.beefy : this.peer;
     this.s.lastCompoundTry = now;
     const res = p?.depositFromWallet ? await p.depositFromWallet(Math.min(target, inWallet)) : { ok: false, why: `la ${who} no está activa`, fatal: true };

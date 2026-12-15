@@ -9,3 +9,11 @@ export function tlKey(pk = process.env.PRIVATE_KEY) {
   return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes("techo-lento")]));
 }
 export const tlWallet = (pk) => new ethers.Wallet(tlKey(pk));
+/** Carteras del live de "entrar en todas" (Jose 2026-12-14): misma derivación con las etiquetas "todas-long" / "todas-short"
+ *  (server/todaslive.mjs las calcula igual). El depósito del día (NLP_ADD_TO=todas) va a la de longs; el bot lo reparte. */
+export function todasKey(side = "long", pk = process.env.PRIVATE_KEY) {
+  if (!pk) throw new Error("falta PRIVATE_KEY");
+  const k = pk.trim().startsWith("0x") ? pk.trim() : `0x${pk.trim()}`;
+  return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes(`todas-${side}`)]));
+}
+export const todasWallet = (side = "long", pk) => new ethers.Wallet(todasKey(side, pk));

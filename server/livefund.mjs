@@ -12,7 +12,7 @@
 // Etiqueta que empieza con "tl": la cuenta debe ser la wallet derivada del live de TECHO LENTO (server/tlwallet.mjs).
 import { ethers } from "ethers";
 import { parseQuote, BASE_ID, BASE_USDC } from "./bridge.mjs";
-import { tlWallet } from "./tlwallet.mjs";
+import { tlWallet, todasWallet } from "./tlwallet.mjs";
 
 const I = new ethers.Interface(["function balanceOf(address) view returns (uint256)", "function allowance(address,address) view returns (uint256)", "function approve(address,uint256)"]);
 const HL_ID = 1337, HL_USDC = "0x00000000000000000000000000000000";
@@ -97,6 +97,10 @@ export class LiveFund {
     if (e.tag.toLowerCase().startsWith("tl")) {
       const d = tlWallet().address;
       if (d.toLowerCase() !== e.dest.toLowerCase()) return `la cuenta ${e.dest} no es la wallet derivada del live de TECHO LENTO (${d})`;
+    }
+    if (e.tag.toLowerCase().startsWith("todas")) {
+      const d = todasWallet("long").address;
+      if (d.toLowerCase() !== e.dest.toLowerCase()) return `la cuenta ${e.dest} no es la cartera de longs derivada de entrar en todas (${d})`;
     }
     if (this.me && e.dest.toLowerCase() === this.me.toLowerCase()) return "la cuenta es la del bot (ahí vive el corto de la beefy-op)";
     return null;
@@ -226,13 +230,14 @@ export class LiveFund {
   liveDest(who) {
     if (who === "techo-lento") return tlWallet().address;
     if (who === "bb7") return ethers.getAddress(String(process.env.LIVE_BB7_ACCOUNT || "0xb1a3a235DEeA70E67Df4827c3cE6B9B14a4fa076").toLowerCase());
+    if (who === "todas") return todasWallet("long").address; // Jose 2026-12-14: entrar en todas entra a la carrera
     return null;
   }
   /** true-ish {ok, usd, out}; {ok:false, why, fatal?, sent?}: sent = puede haber salido dinero (no se reintenta). */
   async depositToLive(who, usd) {
     const dest = this.liveDest(who);
     if (!dest) return { ok: false, why: `"${who}" no es un live conocido`, fatal: true };
-    const bad = this.checkDest({ tag: who === "techo-lento" ? "tl-deposito" : "bb7-deposito", dest });
+    const bad = this.checkDest({ tag: who === "techo-lento" ? "tl-deposito" : who === "todas" ? "todas-deposito" : "bb7-deposito", dest });
     if (bad) return { ok: false, why: bad, fatal: true };
     if (this.busy) return { ok: false, why: "el fondeo de lives está ocupado" };
     if (!(usd >= 5)) return { ok: false, why: `monto $${usd} muy chico` };

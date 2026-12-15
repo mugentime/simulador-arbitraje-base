@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 process.env.PRIVATE_KEY ??= "0x" + "11".repeat(32);
 const { LiveFund } = await import("../server/livefund.mjs");
 const { NeutralLp2 } = await import("../server/neutrallp2.mjs");
-const { tlWallet } = await import("../server/tlwallet.mjs");
+const { tlWallet, todasWallet } = await import("../server/tlwallet.mjs");
+const { deriveKey } = await import("../server/todaslive.mjs");
+const { ethers } = await import("ethers");
 
 const notes = []; const diag = async (m) => notes.push(m);
 const store = { m: {}, async get(k) { return this.m[k]; }, async set(k, v) { this.m[k] = v; } };
@@ -12,6 +14,12 @@ Object.assign(lf, { diag, store, busy: false, x: { wallet: { address: "0x0000000
 assert.equal(lf.liveDest("techo-lento"), tlWallet().address);
 assert.equal(lf.liveDest("bb7"), "0xb1a3a235DEeA70E67Df4827c3cE6B9B14a4fa076");
 assert.equal(lf.liveDest("espejo"), null);
+// entrar en todas (2026-12-14): el worker manda a la misma cartera de longs que calcula el bot live-todas
+assert.equal(lf.liveDest("todas"), todasWallet("long").address);
+assert.equal(todasWallet("long").address, new ethers.Wallet(deriveKey(process.env.PRIVATE_KEY, "todas-long")).address);
+assert.equal(todasWallet("short").address, new ethers.Wallet(deriveKey(" " + process.env.PRIVATE_KEY + "\n", "todas-short")).address);
+assert.equal(lf.checkDest({ tag: "todas-deposito", dest: todasWallet("long").address }), null);
+assert.match(lf.checkDest({ tag: "todas-deposito", dest: todasWallet("short").address }), /no es la cartera de longs/);
 
 // éxito: llama al puente con el destinatario correcto
 let called = null;
