@@ -13,6 +13,11 @@
 //      reintento con espera ante un 429 (sin perder la vuelta).
 //   E. Entrada con orden límite al precio de la señal (el cierre de la vela, el mismo que usa el paper): se llena a ese
 //      precio o mejor; si en TL_LIMIT_S segundos no se llena, se cancela y la señal se omite (TL_ENTRY=market vuelve a IOC).
+// v3.1 (Jose 2026-12-15: "sigue tratando de resolver el error"): con la v3 siguieron los bloqueos "429" (27 en la hora de
+// las 22 UTC; llegan cada ~65 min, unos 5 min seguidos). Ahora la cuenta (posiciones, saldo, órdenes y precios) llega por
+// WebSocket cada ~5 s y las vueltas ya no consultan por REST; los fills se piden cada minuto o cuando cambian las
+// posiciones; órdenes y cancelaciones se reintentan ante un 429 (hasta ≈ 1 min); el cierre de vela usa la última lectura
+// buena (< 2 min) si la nueva falla; y ya no se intenta cancelar un TP/SL que Hyperliquid ya cerró.
 // El paper sigue corriendo para comparar (paper_pnl_usd en el RESUMEN).
 // TP = compra límite reduce-only (GTC) al tp de la señal; SL = stop de mercado reduce-only al sl. Posición aislada a
 // min(TL_LEV, máximo de la moneda). TL_STOP=1 cierra todo a mercado; TL_LIVE=0 deja de abrir (simula).
@@ -113,8 +118,10 @@ export function upsertCandle(c, x, keep = N + 40) {
 }
 /** ¿Es un 429 (Hyperliquid limitando consultas)? */
 export const is429 = (e) => /429|Too Many Requests/i.test(String(e?.message ?? e)) || e?.response?.status === 429;
+/** Cancelar una orden que Hyperliquid ya cerró (se llenó o se canceló sola) no es un error (pura). */
+export const benignCancel = (e) => /never placed, already canceled, or filled/i.test(String(e?.message ?? e));
 
-class Live {
+export class Live {
   constructor() {
     this.w = tlWallet(); this.me = this.w.address;
     this.t = new HttpTransport({ timeout: 20_000 });
@@ -126,18 +133,27 @@ class Live {
     this.orders = new Map(); this.ordersAt = 0; this.paperAt = 0; this.paperSum = null;
     this.exec = { senales: 0, enviadas: 0, llenadas: 0, no_llenadas: 0, desliz: [], espera: [] };
     this.e429 = []; this.queue = Promise.resolve(); this.wsOk = false; this.lastBar = 0;
+    // v3.1: estado de la cuenta por WebSocket (clearinghouseState, spotState, openOrders y allMids llegan solos cada ~5 s)
+    this.wsu = null; this.lastAction = 0; this.lastSt = null; this.lastStAt = 0; this.fillsAt = 0; this.posSig = "";
+    this.src = { ws: 0, rest: 0 }; this.restT = [];
   }
   once(key, msg) { if (this.notes.has(key)) return; this.notes.set(key, msg); log(msg); }
   /** Serializa las tareas (vuelta normal y cierre de vela) para que no se pisen. */
   run(fn) { const p = this.queue.then(fn, fn); this.queue = p.catch(() => {}); return p; }
-  /** Consulta con reintento ante 429: espera 2, 4, 8 s (C). */
+  /** Consulta con reintento ante 429: espera 2, 4, 8 s (C). Con tries = 6 (órdenes) espera hasta ≈ 1 min. */
   async call(fn, tries = 4) {
     for (let k = 0; ; k++) {
+      this.restT.push(Date.now());
       try { return await fn(); } catch (e) {
         if (!is429(e) || k >= tries - 1) throw e;
         this.e429.push(Date.now()); await sleep(2000 * 2 ** k);
       }
     }
+  }
+  /** Acción en Hyperliquid (órdenes, cancelaciones, apalancamiento) con reintento ante 429. Un 429 es un rechazo: no se
+   *  ejecutó nada, así que reintentar no duplica órdenes. */
+  async act(fn, tries = 6) {
+    try { return await this.call(fn, tries); } finally { this.lastAction = Date.now(); }
   }
 
   async loadMeta() {
@@ -170,10 +186,21 @@ class Live {
     this.wsOk = true;
     log(`LIVE velas en tiempo real: ${this.coins().length} monedas por WebSocket`);
   }
+  /** v3.1: la cuenta por WebSocket. Las vueltas de 15 s y el cierre de vela ya no consultan por REST (salvo que el
+   *  WebSocket deje de llegar): así un bloqueo "429" de Hyperliquid ya no tumba la lectura ni el cierre de vela. */
+  async startUserWs() {
+    const S = { ch: null, chAt: 0, spot: null, spotAt: 0, oo: null, ooAt: 0, mids: null, midsAt: 0 };
+    await this.sub.clearinghouseState({ user: this.me }, (d) => { S.ch = d.clearinghouseState; S.chAt = Date.now(); });
+    await this.sub.spotState({ user: this.me }, (d) => { S.spot = d.spotState; S.spotAt = Date.now(); });
+    await this.sub.openOrders({ user: this.me }, (d) => { S.oo = d.orders; S.ooAt = Date.now(); });
+    await this.sub.allMids((d) => { S.mids = d.mids; S.midsAt = Date.now(); });
+    this.wsu = S;
+    log("LIVE cuenta en tiempo real: posiciones, saldo, órdenes y precios por WebSocket");
+  }
   /** Fija margen aislado y apalancamiento una vez por moneda (B: ya no en cada entrada). */
   async setLev(coin) {
     if (this.levSet.has(coin) || !CFG.live) return;
-    await this.ex.updateLeverage({ asset: this.meta.get(coin).id, isCross: false, leverage: this.lev(coin) });
+    await this.act(() => this.ex.updateLeverage({ asset: this.meta.get(coin).id, isCross: false, leverage: this.lev(coin) }), 4);
     this.levSet.add(coin);
   }
   async presetLev() {
@@ -190,28 +217,37 @@ class Live {
   }
   /** Estado de la cuenta (C: las órdenes abiertas solo cada minuto o si se pide). */
   async read(withOrders = false) {
+    const W = this.wsu, now = Date.now(), fresh = (at, ms) => at > 0 && now - at < ms;
+    const wsAcct = W && fresh(W.chAt, 30_000) && fresh(W.spotAt, 30_000);
     const [ch, mids, spot, mode] = await Promise.all([
-      this.call(() => this.info.clearinghouseState({ user: this.me })),
-      this.call(() => this.info.allMids()),
-      this.call(() => this.info.spotClearinghouseState({ user: this.me })).catch(() => null),
+      wsAcct ? W.ch : this.call(() => this.info.clearinghouseState({ user: this.me })),
+      W && fresh(W.midsAt, 60_000) ? W.mids : this.call(() => this.info.allMids()),
+      wsAcct ? W.spot : this.call(() => this.info.spotClearinghouseState({ user: this.me })).catch(() => null),
       this.mode(),
     ]);
-    if (withOrders || Date.now() - this.ordersAt > 60_000) {
-      const oo = await this.call(() => this.info.frontendOpenOrders({ user: this.me }));
-      this.orders = new Map(); for (const o of oo) (this.orders.get(o.coin) ?? this.orders.set(o.coin, []).get(o.coin)).push(o);
-      this.ordersAt = Date.now();
-    }
+    this.src[wsAcct ? "ws" : "rest"]++;
+    // Órdenes: las del WebSocket si llegaron después de la última acción (para no ver una lista vieja tras enviar órdenes);
+    // si no, por REST cuando se piden o cada minuto.
+    let oo = null;
+    if (W && fresh(W.ooAt, 30_000) && W.ooAt > this.lastAction + 1000) { oo = W.oo; this.ordersAt = W.ooAt; }
+    else if (withOrders || now - this.ordersAt > 60_000) { oo = await this.call(() => this.info.frontendOpenOrders({ user: this.me })); this.ordersAt = Date.now(); }
+    if (oo) { this.orders = new Map(); for (const o of oo) (this.orders.get(o.coin) ?? this.orders.set(o.coin, []).get(o.coin)).push(o); }
     const pos = new Map();
     for (const a of ch.assetPositions) { const p = a.position; if (Number(p.szi) !== 0) pos.set(p.coin, { szi: Number(p.szi), entry: Number(p.entryPx), upnl: Number(p.unrealizedPnl), margin: Number(p.marginUsed), liq: p.liquidationPx ? Number(p.liquidationPx) : null, funding: -Number(p.cumFunding?.sinceOpen ?? 0) }); }
     const usdc = (spot?.balances ?? []).find((b) => b.coin === "USDC");
     const spotUsdc = usdc ? { total: Number(usdc.total), hold: Number(usdc.hold) } : null;
-    return { pos, orders: this.orders, mids, mode, ...tlAccount(ch, spotUsdc, mode) };
+    const st = { pos, orders: this.orders, mids, mode, posAt: wsAcct ? W.chAt : Date.now(), ordersAt: this.ordersAt, ...tlAccount(ch, spotUsdc, mode) };
+    this.lastSt = st; this.lastStAt = Date.now();
+    return st;
   }
   /** Fills nuevos (C: incremental; la primera vez desde TL_START_MS). */
-  async newFills() {
+  async newFills(sig = null) {
+    // v3.1: solo cada minuto o cuando cambian las posiciones (abrió, cerró o cambió de tamaño); antes, en cada vuelta de 15 s.
+    if (this.fillsAt && Date.now() - this.fillsAt < 60_000 && (sig === null || sig === this.posSig)) return [...this.fills.values()];
     const start = this.lastFillT ? this.lastFillT - 60_000 : CFG.startMs;
     const d = (await this.call(() => this.info.userFillsByTime({ user: this.me, startTime: start, aggregateByTime: true }))) ?? [];
     for (const f of d) { this.fills.set(fillKey(f), f); if (f.time > this.lastFillT) this.lastFillT = f.time; }
+    this.fillsAt = Date.now(); if (sig !== null) this.posSig = sig;
     return [...this.fills.values()];
   }
   /** Funding cobrado/pagado (C: incremental, una vez por hora). */
@@ -247,7 +283,7 @@ class Live {
   /** Envía varias órdenes en UNA acción (B). Devuelve los statuses en el mismo orden. */
   async batch(wires) {
     if (!wires.length) return [];
-    const r = await this.ex.order({ orders: wires, grouping: "na" });
+    const r = await this.act(() => this.ex.order({ orders: wires, grouping: "na" }));
     return r.response.data.statuses;
   }
   /** TP y SL de varias posiciones a la vez; si el tamaño de las órdenes no cuadra con la posición, las rehace. */
@@ -261,7 +297,7 @@ class Live {
       if (!ok(tpO)) { for (const o of tpO) cancels.push({ a: this.meta.get(coin).id, o: o.oid }); wires.push(this.orderWire(coin, true, sz, tp, { tif: "Gtc", reduceOnly: true })); }
     }
     if (!CFG.live) return 0;
-    if (cancels.length) await this.ex.cancel({ cancels }).catch((e) => log(`LIVE ERROR cancelar TP/SL: ${(e.message || String(e)).slice(0, 160)}`));
+    if (cancels.length) await this.act(() => this.ex.cancel({ cancels })).catch((e) => log(`LIVE ERROR cancelar TP/SL: ${(e.message || String(e)).slice(0, 160)}`));
     if (wires.length) {
       const st = await this.batch(wires);
       st.forEach((s, i) => { if (s?.error) log(`LIVE ERROR TP/SL ${[...this.meta].find(([, v]) => v.id === wires[i].a)?.[0]}: ${s.error}`); });
@@ -293,7 +329,13 @@ class Live {
     const coins = this.coins();
     const missing = coins.filter((c) => idxOf(this.candles[c] ?? [], t0) < 0 && (this.candles[c]?.length ?? 0) > 0 && this.candles[c].at(-1)[0] < t0);
     const br = breadthAt(Object.fromEntries(coins.map((c) => [c, this.candles[c] ?? []])), t0);
-    const st = await this.read(true);
+    // v3.1: si la lectura falla (p. ej. un bloqueo 429 largo), usa la última lectura buena de menos de 2 min en lugar de
+    // perder la vela (antes la vela se perdía con un "LIVE ERROR cierre de vela").
+    let st;
+    try { st = await this.read(true); } catch (e) {
+      if (!this.lastSt || Date.now() - this.lastStAt > 120_000) throw e;
+      st = this.lastSt; log(`LIVE cierre de vela con la lectura de hace ${Math.round((Date.now() - this.lastStAt) / 1000)} s (${(e.message || String(e)).slice(0, 80)})`);
+    }
     const sigs = [], skips = {};
     for (const coin of coins) {
       const c = this.candles[coin] ?? [], i = idxOf(c, t0);
@@ -346,7 +388,7 @@ class Live {
       const p = st.pos.get(coin), filledSz = p ? Math.abs(p.szi) : 0;
       const resting = (st.orders.get(coin) ?? []).some((o) => o.oid === q.oid);
       if (!resting || Date.now() >= q.until) {
-        if (resting && CFG.live) await this.ex.cancel({ cancels: [{ a: this.meta.get(coin).id, o: q.oid }] }).catch((e) => log(`LIVE ERROR cancelar entrada ${coin}: ${(e.message || String(e)).slice(0, 120)}`));
+        if (resting && CFG.live) await this.act(() => this.ex.cancel({ cancels: [{ a: this.meta.get(coin).id, o: q.oid }] })).catch((e) => log(`LIVE ERROR cancelar entrada ${coin}: ${(e.message || String(e)).slice(0, 120)}`));
         this.pending.delete(coin);
         if (filledSz > 0) this.logEntry(q.p, filledSz, p.entry, this.lastFillT || Date.now());
         else { this.exec.no_llenadas++; log(`LIVE OMITE ${coin}: la orden límite a ${r6(q.p.cierre)} no se llenó en ${CFG.limitS} s (el precio se fue hacia el TP)`); }
@@ -358,8 +400,9 @@ class Live {
   async tick() {
     if (!this.meta) await this.loadMeta();
     const st = await this.read();
-    const trades = tradesFromFills(await this.newFills());
-    if (CFG.stop) { for (const [coin, p] of st.pos) { await this.ex.cancel({ cancels: (st.orders.get(coin) ?? []).map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) }).catch(() => {}); await this.flatten(coin, p.szi, st.mids, "TL_STOP"); } }
+    const sig = [...st.pos].map(([c, p]) => `${c}:${p.szi}`).sort().join(",");
+    const trades = tradesFromFills(await this.newFills(sig));
+    if (CFG.stop) { for (const [coin, p] of st.pos) { await this.act(() => this.ex.cancel({ cancels: (st.orders.get(coin) ?? []).map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) })).catch(() => {}); await this.flatten(coin, p.szi, st.mids, "TL_STOP"); } }
     if (this.pending.size) await this.checkPending(await this.read(true));
     if (!CFG.stop && CFG.live) {
       const prot = [];
@@ -371,15 +414,19 @@ class Live {
       }
       const n = await this.protectAll(prot).catch((e) => { log(`LIVE ERROR TP/SL: ${e.message}`); return 0; });
       if (n) log(`LIVE repuse ${n} órdenes de TP/SL`);
-      for (const [coin, os] of st.orders) {
+      // Órdenes sin posición: solo con órdenes y posiciones de la misma lectura (≤ 10 s entre sí y después de la última
+      // acción). Antes se cruzaban posiciones nuevas con una lista de órdenes de hasta 1 min y se intentaba cancelar un
+      // TP/SL que Hyperliquid ya había cerrado ("LIVE ERROR cancelar … Order was never placed, already canceled, or filled").
+      const sameRead = Math.abs(st.ordersAt - st.posAt) < 10_000 && st.ordersAt > this.lastAction && st.posAt > this.lastAction;
+      for (const [coin, os] of sameRead ? st.orders : []) {
         if (this.pending.has(coin)) continue;
         if (st.pos.has(coin)) {
           // entrada límite que quedó viva sin seguimiento (p. ej. tras un reinicio): se cancela al pasar TL_LIMIT_S
           const stale = os.filter((o) => !o.reduceOnly && Date.now() - Number(o.timestamp ?? 0) > CFG.limitS * 1000);
-          if (stale.length) { await this.ex.cancel({ cancels: stale.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) }).then(() => log(`LIVE ${coin}: cancelé ${stale.length} entrada(s) límite vencida(s)`)).catch(() => {}); this.ordersAt = 0; }
+          if (stale.length) { await this.act(() => this.ex.cancel({ cancels: stale.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) })).then(() => log(`LIVE ${coin}: cancelé ${stale.length} entrada(s) límite vencida(s)`)).catch(() => {}); this.ordersAt = 0; }
           continue;
         }
-        await this.ex.cancel({ cancels: os.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) }).then(() => log(`LIVE ${coin}: cancelé ${os.length} órdenes sin posición`)).catch((e) => log(`LIVE ERROR cancelar ${coin}: ${(e.message || String(e)).slice(0, 120)}`));
+        await this.act(() => this.ex.cancel({ cancels: os.map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) })).then(() => log(`LIVE ${coin}: cancelé ${os.length} órdenes sin posición`)).catch((e) => { if (!benignCancel(e)) log(`LIVE ERROR cancelar ${coin}: ${(e.message || String(e)).slice(0, 120)}`); });
         this.ordersAt = 0;
       }
     }
@@ -401,10 +448,10 @@ class Live {
     const wins = rows.filter((r) => r.pnl_usd > 0).length;
     let upnl = 0; for (const p of st.pos.values()) upnl += p.upnl;
     this.maxOpen = Math.max(this.maxOpen ?? 0, st.pos.size); this.maxUsed = Math.max(this.maxUsed ?? 0, st.used);
-    this.e429 = this.e429.filter((x) => Date.now() - x < 3600_000);
+    this.e429 = this.e429.filter((x) => Date.now() - x < 3600_000); this.restT = this.restT.filter((x) => Date.now() - x < 3600_000);
     const avg = (a) => (a.length ? r6(a.reduce((x, y) => x + y, 0) / a.length) : null);
     const s = {
-      estrategia: `LIVE TECHO LENTO v3 (señal propia al cierre de la vela de 15 min, mismas reglas que el paper; entrada ${CFG.entry === "limit" ? `límite al precio de la señal (${CFG.limitS} s)` : "a mercado"}; margen aislado, ${CFG.usdPct > 0 ? `${r6(CFG.usdPct * 100)} % de la cuenta por operación (mín. $${CFG.usd})` : `$${CFG.usd} por operación`})`,
+      estrategia: `LIVE TECHO LENTO v3.1 (señal propia al cierre de la vela de 15 min, mismas reglas que el paper; entrada ${CFG.entry === "limit" ? `límite al precio de la señal (${CFG.limitS} s)` : "a mercado"}; margen aislado, ${CFG.usdPct > 0 ? `${r6(CFG.usdPct * 100)} % de la cuenta por operación (mín. $${CFG.usd})` : `$${CFG.usd} por operación`})`,
       usd_por_operacion: r6(opUsd(st.account)), live: CFG.live, stop: CFG.stop, wallet: this.me,
       inicio: CFG.startMs, ahora: Date.now(), operaciones: rows.length, aciertos_pct: rows.length ? r6((wins / rows.length) * 100) : 0,
       neto_promedio_pct: rows.length ? r6(rows.reduce((a, r) => a + r.neto_pct, 0) / rows.length) : 0, pnl_usd: r6(pnl), funding_usd: r6(this.funding),
@@ -413,6 +460,7 @@ class Live {
       paper_pnl_usd: pp?.pnl_usd ?? null, paper_operaciones: pp?.operaciones ?? null,
       senal: "propia", velas_ws: this.wsOk, ejecucion: { senales: this.exec.senales, enviadas: this.exec.enviadas, llenadas: this.exec.llenadas, no_llenadas: this.exec.no_llenadas, desliz_prom_pct: avg(this.exec.desliz), retraso_prom_s: avg(this.exec.espera), pendientes: this.pending.size, desde: this.started },
       errores_429_hora: this.e429.length,
+      cuenta_por_ws: !!(this.wsu && Date.now() - this.wsu.chAt < 30_000), lecturas: { ...this.src }, consultas_rest_hora: this.restT.length,
       posiciones: Object.fromEntries([...st.pos].map(([c, p]) => [c, { ...p, ...(this.levels.get(c) ?? {}), ordenes: (st.orders.get(c) ?? []).map((o) => `${o.isTrigger ? "SL" : o.reduceOnly ? "TP" : "ENTRADA"} ${o.triggerPx && o.isTrigger ? o.triggerPx : o.limitPx}`) }])),
       trades: rows,
     };
@@ -439,11 +487,12 @@ class Live {
 if (process.argv[1]?.endsWith("techolive.mjs")) {
   const L = new Live();
   L.started = Date.now();
-  log(`LIVE ARRANQUE ${J({ wallet: L.me, ...CFG, version: "v3 señal propia" })}`);
+  log(`LIVE ARRANQUE ${J({ wallet: L.me, ...CFG, version: "v3.1 cuenta por WebSocket" })}`);
   (async () => {
     for (;;) { try { await L.loadMeta(); break; } catch (e) { log(`LIVE ERROR meta: ${e.message}`); await sleep(15_000); } }
     await L.loadCandles();
     try { await L.startWs(); } catch (e) { log(`LIVE ERROR WebSocket: ${(e.message || String(e)).slice(0, 200)} · uso REST cada vela`); }
+    try { if (L.sub) await L.startUserWs(); } catch (e) { log(`LIVE ERROR WebSocket de la cuenta: ${(e.message || String(e)).slice(0, 200)} · leo la cuenta por REST`); }
     L.scheduleBars();
     const go = () => L.run(() => L.tick()).catch((e) => log(`LIVE ERROR ${(e.message || String(e)).slice(0, 220)}`));
     go(); setInterval(go, CFG.everyS * 1000);
