@@ -9,6 +9,10 @@
 # RESUMEN (2026-12-14): metido_usd = fondeo + depósitos − retiros, leído del ledger de Hyperliquid (userNonFundingLedgerUpdates,
 # cada 10 min, guardado en el estado); DEPOSITOS_EXTRA_USD (opcional) se suma como respaldo. ganancia_usd = valor_cuenta_usd −
 # metido_usd; valor_cuenta_usd = USDC total del spot (cuenta unificada; ya trae el PnL abierto). Log "DEPOSITO +$X (metido ahora $Y)".
+# LOTE FIJO (Jose 2026-12-15): NOTIONAL_BASE=metido → el nocional es NOTIONAL_PCT × lo metido (fondeo + depósitos − retiros),
+# no × el valor de la cuenta: no crece con las ganancias ni baja con las pérdidas, solo con depósitos/retiros. Backtest de 6 meses
+# (doc 102): fijo 50 % del inicial +76 % / caída −40 %, contra 30.725 % de la cuenta reinvirtiendo +43 % / −40 %.
+# Sin la variable (o "cuenta") sigue como antes. El tope de margen libre (free ≥ lote/5 × 1.2) se mantiene.
 import os, json, time, math, threading, statistics, traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from eth_account import Account
@@ -21,6 +25,7 @@ COINS = ["ARB", "BTC", "ETH", "SOL", "DOGE", "WIF", "OP"]
 N, K, TPM, HOLD_MS = 100, 3.6, 9.0, 12 * 3600_000
 NOTIONAL = float(os.environ.get("NOTIONAL_USD", "15"))  # con NOTIONAL_PCT > 0 es el mínimo por operación
 NOTIONAL_PCT = float(os.environ.get("NOTIONAL_PCT", "0"))  # Jose 2026-12-11: monto por operación proporcional a la cuenta (como TECHO LENTO)
+NOTIONAL_BASE = os.environ.get("NOTIONAL_BASE", "cuenta").strip().lower()  # Jose 2026-12-15: "metido" = lote fijo sobre lo metido
 LEV = int(os.environ.get("LEVERAGE", "5"))
 MAX_OPEN = int(os.environ.get("MAX_OPEN", "10"))
 MIN_EQ = float(os.environ.get("MIN_EQUITY_USD", "25"))
@@ -31,9 +36,20 @@ STATE_F, KEY_F = f"{DATA}/state_live_bb7.json", f"{DATA}/key_bb7.json"
 
 
 def op_usd(eq):
-    """Nocional por operación: NOTIONAL_PCT × valor de la cuenta, nunca menos de NOTIONAL_USD."""
-    if NOTIONAL_PCT > 0 and eq and eq > 0:
-        return max(NOTIONAL, math.floor(eq * NOTIONAL_PCT * 100) / 100)
+    """Nocional por operación: NOTIONAL_PCT × base, nunca menos de NOTIONAL_USD.
+    Base = lo metido si NOTIONAL_BASE=metido (y ya se conoce), si no el valor de la cuenta."""
+    if NOTIONAL_PCT > 0:
+        base = None
+        if NOTIONAL_BASE == "metido":
+            try:
+                m = metido()
+                base = m if m and m > 0 else None
+            except Exception:
+                base = None
+        if base is None:
+            base = eq if eq and eq > 0 else None
+        if base:
+            return max(NOTIONAL, math.floor(base * NOTIONAL_PCT * 100) / 100)
     return NOTIONAL
 
 
@@ -391,7 +407,8 @@ def summary(acc=None):
     val = acc["valor"] if acc else None
     met = metido() if base else None
     ganancia = round(val - met, 4) if (val is not None and met) else None
-    tam = f"{NOTIONAL_PCT*100:.3f} % de la cuenta (mín. ${NOTIONAL:.0f})" if NOTIONAL_PCT > 0 else f"${NOTIONAL:.0f}"
+    tam = (f"{NOTIONAL_PCT*100:.3f} % de {'lo metido, fijo' if NOTIONAL_BASE == 'metido' else 'la cuenta'} (mín. ${NOTIONAL:.0f})"
+           if NOTIONAL_PCT > 0 else f"${NOTIONAL:.0f}")
     return {"estrategia": f"LIVE Bollinger 5m 7 monedas · n{N} σ{K} · TP {TPM}σ · 12 h · {tam} a {LEV}x · máx {MAX_OPEN}",
             "usd_por_operacion": op_usd(eq) if eq is not None else None,
             "cuenta": ME, "ahora": int(time.time() * 1000), "fondeada_mx": mx(st["fondeada_t"]) if st["fondeada_t"] else None,
@@ -496,7 +513,8 @@ def enviar_unico(acc):
         save()
         log(f"ERROR ENVIO {ENVIAR_ID}: {json.dumps(resp)[:200]}")
 
-log(f"ARRANQUE live-bb7 cuenta {ME} · ${NOTIONAL}{f' mín · {NOTIONAL_PCT*100:.3f} % de la cuenta' if NOTIONAL_PCT > 0 else ''} a {LEV}x · máx {MAX_OPEN} · entradas {'sí' if ENTRIES and not CLOSE_ALL else 'NO'} · lotes guardados {len(st['lots'])}")
+_base_txt = "lo metido (lote fijo)" if NOTIONAL_BASE == "metido" else "la cuenta"
+log(f"ARRANQUE live-bb7 cuenta {ME} · ${NOTIONAL}{f' mín · {NOTIONAL_PCT*100:.3f} % de {_base_txt}' if NOTIONAL_PCT > 0 else ''} a {LEV}x · máx {MAX_OPEN} · entradas {'sí' if ENTRIES and not CLOSE_ALL else 'NO'} · lotes guardados {len(st['lots'])}")
 
 last_sum, last_wait = 0, 0
 while True:
