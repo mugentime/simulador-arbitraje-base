@@ -47,6 +47,10 @@ const CFG = {
   maxAgeMin: Number(E("TL_MAX_AGE_MIN", "12")),
   maxLateMin: Number(E("TL_MAX_LATE_MIN", "45")),
   maxTpUsed: Number(E("TL_MAX_TP_USED", "0.25")),
+  // envío único de todo el saldo tras detenerlo (Jose 2026-12-17: "Pasa todo su capital a entrar a todas")
+  sendTo: E("TL_SEND_TO", "").trim(),
+  sendId: E("TL_SEND_ID", "").trim(),
+  sendAfterMs: Number(E("TL_SEND_AFTER_MS", "0")),
 };
 const log = (m) => console.log(`${new Date().toISOString().replace("T", " ").slice(0, 19)} ${m}`);
 const J = (o) => JSON.stringify(o);
@@ -396,6 +400,36 @@ export class Live {
     }
   }
 
+  /** Envío único de todo el saldo a otra cuenta (Jose 2026-12-17: "Deten techo lento… Pasa todo su capital a entrar a todas").
+   *  Solo con TL_STOP=1, sin posiciones ni órdenes abiertas. Nunca dos veces: antes de enviar busca en el ledger un envío a
+   *  TL_SEND_TO posterior a TL_SEND_AFTER_MS; tras un intento espera 10 min a que el ledger lo muestre antes de reintentar. */
+  async sendOut(st) {
+    const to = CFG.sendTo, id = CFG.sendId;
+    if (!to || !id || this.sendDone) return;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(to) || to.toLowerCase() === this.me.toLowerCase()) { this.once(`envbad:${id}`, `LIVE ERROR ENVIO ${id}: destino inválido ${to}`); return; }
+    if (st.orders.size) { this.once(`envord:${id}`, `LIVE ENVIO ${id} esperando: quedan órdenes abiertas`); return; }
+    const ups = (await this.call(() => this.info.userNonFundingLedgerUpdates({ user: this.me, startTime: CFG.sendAfterMs || Date.now() - 86400_000 }))) ?? [];
+    const hit = ups.find((u) => { const d = u?.delta ?? {}; return ["send", "usdSend", "spotTransfer"].includes(d.type) && String(d.user ?? "").toLowerCase() === this.me.toLowerCase() && String(d.destination ?? "").toLowerCase() === to.toLowerCase(); });
+    if (hit) { this.sendDone = true; log(`LIVE ENVIO HECHO ${id}: $${Number(hit.delta.amount ?? hit.delta.usdc ?? hit.delta.usdcValue ?? 0).toFixed(2)} a ${to} (confirmado en el ledger, tx ${hit.hash})`); return; }
+    if (this.sendTry && Date.now() - this.sendTry < 600_000) return;
+    const amt = Math.floor(st.account * 100) / 100;
+    if (!(amt >= 1)) { this.once(`envlow:${id}`, `LIVE ENVIO ${id}: saldo insuficiente ($${st.account})`); return; }
+    const uni = (m) => m === "unifiedAccount" || m === "portfolioMargin";
+    let dmode = null; try { const j = await this.call(() => this.info.userAbstraction({ user: to })); dmode = typeof j === "string" ? j : null; } catch { dmode = null; }
+    this.sendTry = Date.now(); this.lastAction = Date.now();
+    let how;
+    if (uni(st.mode)) {
+      if (!this.usdcTok) { const sm = await this.call(() => this.info.spotMeta()); const u = sm.tokens.find((x) => x.name === "USDC"); if (!u) throw new Error("spotMeta sin USDC"); this.usdcTok = `${u.name}:${u.tokenId}`; }
+      how = `sendAsset spot→${uni(dmode) ? "spot" : "perp"}`;
+      await this.act(() => this.ex.sendAsset({ destination: to, sourceDex: "spot", destinationDex: uni(dmode) ? "spot" : "", token: this.usdcTok, amount: amt.toFixed(2) }));
+    } else {
+      how = "usdSend";
+      await this.act(() => this.ex.usdSend({ destination: to, amount: amt.toFixed(2) }));
+    }
+    this.sendDone = true;
+    log(`LIVE ENVIO HECHO ${id}: $${amt.toFixed(2)} a ${to} (${how}; destino ${dmode})`);
+  }
+
   /** Vuelta normal (cada TL_EVERY_S): TP/SL presentes, órdenes huérfanas, entradas pendientes, resumen. */
   async tick() {
     if (!this.meta) await this.loadMeta();
@@ -403,6 +437,7 @@ export class Live {
     const sig = [...st.pos].map(([c, p]) => `${c}:${p.szi}`).sort().join(",");
     const trades = tradesFromFills(await this.newFills(sig));
     if (CFG.stop) { for (const [coin, p] of st.pos) { await this.act(() => this.ex.cancel({ cancels: (st.orders.get(coin) ?? []).map((o) => ({ a: this.meta.get(coin).id, o: o.oid })) })).catch(() => {}); await this.flatten(coin, p.szi, st.mids, "TL_STOP"); } }
+    if (CFG.stop && st.pos.size === 0) await this.sendOut(st).catch((e) => log(`LIVE ERROR ENVIO ${CFG.sendId}: ${(e.message || String(e)).slice(0, 200)}`));
     if (this.pending.size) await this.checkPending(await this.read(true));
     if (!CFG.stop && CFG.live) {
       const prot = [];
