@@ -368,8 +368,11 @@ export class NeutralLp2 {
       await this.note(`ancho del rango [${lo}, ${hi}] (≈ ±${((1.0001 ** ((hi - lo) / 2) - 1) * 100).toFixed(1)} %) distinto del pedido ±${cfg.rangePct} % → re-centra al ancho nuevo`);
       await this.recenter(r);
     }
-    // 3) ganancia realizada: comisiones por cobrar ≥ umbral → cobra y re-apalanca
-    else if (cfg.addUsd > 0 && r.inRange && r.feesUsd != null && Date.now() - (this.s.addAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
+    // 3) depósito del día. Solo exige la espejo en rango (y sus comisiones leídas) cuando el dinero entra a la espejo;
+    //    a cualquier otro destino (arcadia, beefy-op, live, todas) sale a su hora aunque la espejo esté fuera de rango
+    //    (Jose, 17 dic 2026: "¿qué tiene que ver que la espejo esté dentro o fuera de rango si el depósito no va a la espejo?")
+    else if (cfg.addUsd > 0 && (cfg.addTo !== "espejo" || (r.inRange && r.feesUsd != null)) && Date.now() - (this.s.addAt ?? 0) >= cfg.addEveryH * 3600_000) await this.addCapital(r);
+    // 3b) ganancia realizada: comisiones por cobrar ≥ umbral → cobra y re-apalanca
     else if (cfg.compoundUsd > 0 && r.inRange && r.feesUsd != null && r.feesUsd >= cfg.compoundUsd) await this.compound(r);
     // envío a un live por la ruta barata ya empezado (quema hecha): sigue cada vuelta aunque la espejo esté fuera de rango
     if (this.liveInFlight()) await this.addToPeer(this.addTarget, 0, this.cheap.s.cur.who).catch((e) => this.note(`depósito a ${this.cheap.s.cur?.who}: error ${(e.shortMessage || e.message || String(e)).slice(0, 160)}`));
@@ -458,6 +461,8 @@ export class NeutralLp2 {
     if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op" || cfg.addTo === "techo-lento" || cfg.addTo === "bb7" || cfg.addTo === "todas") {
       const done = await this.addToPeer(target, inWallet, cfg.addTo);
       if (done !== null) return done;
+      // el destino no puede recibir y el depósito cae a la espejo: eso sí necesita la espejo en rango
+      if (!r.inRange || r.feesUsd == null) { this.s.lastCompoundTry = now; return false; }
     }
     this.addTargetNow = target;
     // saludes esperadas con el apalancamiento más bajo de la lista: si ni así pasan, no mueve el dinero
