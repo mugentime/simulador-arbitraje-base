@@ -12,6 +12,8 @@
 # LOTE FIJO (Jose 2026-12-15): NOTIONAL_BASE=metido → el nocional es NOTIONAL_PCT × lo metido (fondeo + depósitos − retiros),
 # no × el valor de la cuenta: no crece con las ganancias ni baja con las pérdidas, solo con depósitos/retiros. Backtest de 6 meses
 # (doc 102): fijo 50 % del inicial +76 % / caída −40 %, contra 30.725 % de la cuenta reinvirtiendo +43 % / −40 %.
+# REAJUSTE (Jose 2026-12-17): si el valor de la cuenta se aleja más de LOTE_REAJUSTE_USD ($49) de la base del lote, en ganancia
+# o en pérdida, la base pasa al valor de la cuenta (escalón); log "LOTE REAJUSTE". RESUMEN: lote_base_usd.
 # Sin la variable (o "cuenta") sigue como antes. El tope de margen libre (free ≥ lote/5 × 1.2) se mantiene.
 import os, json, time, math, threading, statistics, traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -26,6 +28,7 @@ N, K, TPM, HOLD_MS = 100, 3.6, 9.0, 12 * 3600_000
 NOTIONAL = float(os.environ.get("NOTIONAL_USD", "15"))  # con NOTIONAL_PCT > 0 es el mínimo por operación
 NOTIONAL_PCT = float(os.environ.get("NOTIONAL_PCT", "0"))  # Jose 2026-12-11: monto por operación proporcional a la cuenta (como TECHO LENTO)
 NOTIONAL_BASE = os.environ.get("NOTIONAL_BASE", "cuenta").strip().lower()  # Jose 2026-12-15: "metido" = lote fijo sobre lo metido
+LOTE_REAJUSTE = float(os.environ.get("LOTE_REAJUSTE_USD", "49"))  # Jose 2026-12-17: si la cuenta se aleja más de esto, el lote se reajusta
 LEV = int(os.environ.get("LEVERAGE", "5"))
 MAX_OPEN = int(os.environ.get("MAX_OPEN", "10"))
 MIN_EQ = float(os.environ.get("MIN_EQUITY_USD", "25"))
@@ -37,13 +40,12 @@ STATE_F, KEY_F = f"{DATA}/state_live_bb7.json", f"{DATA}/key_bb7.json"
 
 def op_usd(eq):
     """Nocional por operación: NOTIONAL_PCT × base, nunca menos de NOTIONAL_USD.
-    Base = lo metido si NOTIONAL_BASE=metido (y ya se conoce), si no el valor de la cuenta."""
+    Base = lote_base(eq) si NOTIONAL_BASE=metido (lote fijo con reajuste por escalones), si no el valor de la cuenta."""
     if NOTIONAL_PCT > 0:
         base = None
         if NOTIONAL_BASE == "metido":
             try:
-                m = metido()
-                base = m if m and m > 0 else None
+                base = lote_base(eq)
             except Exception:
                 base = None
         if base is None:
@@ -51,6 +53,36 @@ def op_usd(eq):
         if base:
             return max(NOTIONAL, math.floor(base * NOTIONAL_PCT * 100) / 100)
     return NOTIONAL
+
+
+def lote_base(eq):
+    """Base del lote fijo (Jose 2026-12-17: "si la cuenta cambia más de 49 dólares los notional también tienen que cambiar").
+    Arranca en lo metido; un depósito o retiro la mueve lo mismo que lo metido; y si el valor de la cuenta se aleja más de
+    LOTE_REAJUSTE_USD (49) de la base, en ganancia o en pérdida, la base pasa a ser el valor de la cuenta (nuevo escalón)."""
+    m = metido()
+    if not m or m <= 0:
+        return None
+    if st.get("lote_base") is None:
+        st["lote_base"], st["lote_metido"] = m, m
+        log(f"LOTE base ${m:.2f} (lo metido) · reajuste si la cuenta se aleja más de ${LOTE_REAJUSTE:.0f}")
+        save()
+    if abs(m - st["lote_metido"]) > 1e-6:
+        antes = st["lote_base"]
+        st["lote_base"] = max(0.0, st["lote_base"] + (m - st["lote_metido"]))
+        st["lote_metido"] = m
+        # el valor de la cuenta sube/baja antes de que el ledger (cada 10 min) vea el movimiento: si ya hubo un REAJUSTE por
+        # ese mismo dinero, no se cuenta dos veces (la base queda en el valor de la cuenta)
+        if eq and eq > 0 and abs(eq - st["lote_base"]) > LOTE_REAJUSTE:
+            st["lote_base"] = round(eq, 4)
+        log(f"LOTE base ${antes:.2f} → ${st['lote_base']:.2f} (depósito/retiro: metido ahora ${m:.2f})")
+        save()
+    if eq and eq > 0 and abs(eq - st["lote_base"]) > LOTE_REAJUSTE:
+        antes = st["lote_base"]
+        st["lote_base"] = round(eq, 4)
+        log(f"LOTE REAJUSTE base ${antes:.2f} → ${eq:.2f} (la cuenta se movió ${eq - antes:+.2f}, más de ${LOTE_REAJUSTE:.0f})"
+            f" · lote ${max(NOTIONAL, math.floor(eq * NOTIONAL_PCT * 100) / 100):.2f}")
+        save()
+    return st["lote_base"]
 
 
 def log(*a):
@@ -407,10 +439,11 @@ def summary(acc=None):
     val = acc["valor"] if acc else None
     met = metido() if base else None
     ganancia = round(val - met, 4) if (val is not None and met) else None
-    tam = (f"{NOTIONAL_PCT*100:.3f} % de {'lo metido, fijo' if NOTIONAL_BASE == 'metido' else 'la cuenta'} (mín. ${NOTIONAL:.0f})"
+    tam = (f"{NOTIONAL_PCT*100:.3f} % de {f'lo metido, fijo con reajuste a ±${LOTE_REAJUSTE:.0f}' if NOTIONAL_BASE == 'metido' else 'la cuenta'} (mín. ${NOTIONAL:.0f})"
            if NOTIONAL_PCT > 0 else f"${NOTIONAL:.0f}")
     return {"estrategia": f"LIVE Bollinger 5m 7 monedas · n{N} σ{K} · TP {TPM}σ · 12 h · {tam} a {LEV}x · máx {MAX_OPEN}",
             "usd_por_operacion": op_usd(eq) if eq is not None else None,
+            "lote_base_usd": round(st["lote_base"], 4) if st.get("lote_base") is not None else None,
             "cuenta": ME, "ahora": int(time.time() * 1000), "fondeada_mx": mx(st["fondeada_t"]) if st["fondeada_t"] else None,
             "dias": round(days, 2), "capital_inicial_usd": base,
             "metido_usd": round(met, 4) if met else None, "depositos": depositos_lista(),
