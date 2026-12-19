@@ -51,6 +51,7 @@ const I = new ethers.Interface([
 ]);
 const M = new ethers.Interface(ART.abi);
 const MAX128 = (1n << 128n) - 1n;
+const CLOSED_RESERVE_USD = 1e6; // espejo cerrada con depósitos: aparta todo el USDC de la wallet para el depósito del día
 const env = (k, d) => process.env[`NLP2_${k}`] ?? process.env[`NLP_${k}`] ?? d;
 
 // ---------------------------------------------------------------- funciones puras (test-local/test_neutrallp2.mjs)
@@ -172,7 +173,13 @@ export class NeutralLp2 {
   /** Objetivo del próximo depósito: el monto diario + lo que quedó debiendo. */
   get addTarget() { return +(this.cfg.addUsd + (this.s?.addOwedUsd ?? 0)).toFixed(2); }
   /** USDC de la wallet apartado para el próximo depósito (0 si no hay depósitos periódicos o la posición no los recibe). */
-  reserveUsd() { return this.cfg.addUsd > 0 && this.s?.tokenId && !this.s.closed && this.canCompound ? this.addTarget : 0; }
+  reserveUsd() {
+    if (this.closedDeposits) return CLOSED_RESERVE_USD; // espejo cerrada: lo que devolvió queda para los depósitos del día (nadie más lo gasta)
+    return this.cfg.addUsd > 0 && this.s?.tokenId && !this.s.closed && this.canCompound ? this.addTarget : 0;
+  }
+  /** Espejo cerrada pero el calendario del depósito sigue (Jose, 19 dic 2026: "cerrarlo y que empiece a depositar $50 diarios al que
+   *  esté en primer lugar"): el USDC que devolvió el cierre se queda en la wallet y sale de ahí $50 al día al destino NLP_ADD_TO. */
+  get closedDeposits() { return !!(this.s?.closed && this.cfg.addUsd > 0 && this.cfg.addTo !== "espejo" && this.canCompound); }
 
   async init() {
     this.s = (await this.store.get("nlp2")) ?? { runs: {}, tokenId: null, events: [], actions: 0, recenters: 0, transfers: 0, deleverages: 0 };
@@ -231,6 +238,7 @@ export class NeutralLp2 {
       }
       if (this.cfg.tag && !this.s.runs[this.cfg.tag]?.done && !this.s.tokenId) await this.open(this.cfg.tag);
       if (this.s.tokenId && !this.s.closed) await this.monitor();
+      else if (this.s.closed) await this.depositWhileClosed();
     } finally { this.busy = false; await this.save().catch(() => {}); }
   }
 
@@ -462,7 +470,7 @@ export class NeutralLp2 {
       const done = await this.addToPeer(target, inWallet, cfg.addTo);
       if (done !== null) return done;
       // el destino no puede recibir y el depósito cae a la espejo: eso sí necesita la espejo en rango
-      if (!r.inRange || r.feesUsd == null) { this.s.lastCompoundTry = now; return false; }
+      if (!r || this.s.closed || !r.inRange || r.feesUsd == null) { this.s.lastCompoundTry = now; return false; }
     }
     this.addTargetNow = target;
     // saludes esperadas con el apalancamiento más bajo de la lista: si ni así pasan, no mueve el dinero
@@ -709,6 +717,25 @@ export class NeutralLp2 {
       return { ok: true, usd: got };
     } catch (e) { return { ok: false, why: (e.shortMessage || e.message || String(e)).slice(0, 160) }; }
     finally { this.busy = false; await this.save().catch(() => {}); }
+  }
+
+  /** Espejo cerrada: sigue el depósito del día (mismo calendario, fondeo y cuenta de lo que queda debiendo) hacia NLP_ADD_TO,
+   *  y avanza un envío a un live ya empezado. Con NLP_ADD_TO=espejo no hay a dónde mandarlo: lo avisa una vez al día. */
+  async depositWhileClosed() {
+    const cfg = this.cfg, now = Date.now();
+    if (this.liveInFlight()) { await this.addToPeer(this.addTarget, 0, this.cheap.s.cur.who).catch((e) => this.note(`depósito a ${this.cheap.s.cur?.who}: error ${(e.shortMessage || e.message || String(e)).slice(0, 160)}`)); return; }
+    if (!(cfg.addUsd > 0)) return;
+    if (!this.closedDeposits) {
+      if (now - (this.s.closedNoteAt ?? 0) > 20 * 3600_000) { this.s.closedNoteAt = now; await this.note(`cerrada · el depósito del día no sale: NLP_ADD_TO=${cfg.addTo} es la espejo (pon otro destino)`); }
+      return;
+    }
+    const dueAt = (this.s.addAt ?? 0) + cfg.addEveryH * 3600_000;
+    if (now - (this.s.closedLineAt ?? 0) > 3600_000) {
+      this.s.closedLineAt = now;
+      const usdc = Number(await this.c(NLP.USDC).balanceOf(this.me).catch(() => 0n)) / 1e6;
+      await this.note(`cerrada${this.s.closeReturned != null ? ` · devolvió $${this.s.closeReturned.toFixed(2)}` : ""} · depósito del día → ${cfg.addTo} ($${this.addTarget} cada ${cfg.addEveryH} h) · próximo ${new Date(Math.max(now, dueAt)).toISOString().slice(0, 16).replace("T", " ")} UTC · USDC en la wallet $${usdc.toFixed(2)} (≈ ${Math.floor(usdc / Math.max(1, cfg.addUsd))} depósitos)`);
+    }
+    if (now >= dueAt) await this.addCapital(null);
   }
 
   /** Cierra todo: repaga Revert, saca el NFT, cada moneda repaga su deuda (swap del sobrante hacia la otra), retira el USDC; saldos al dueño. */
