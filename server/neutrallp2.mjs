@@ -748,8 +748,12 @@ export class NeutralLp2 {
       const fees = await this.pendingFees(id).catch(() => [0n, 0n]);
       const sw = closeSwap({ x0: r.am.a0 + Number(fees[0]), x1: r.am.a1 + Number(fees[1]), d0: Number(r.d0), d1: Number(r.d1), px: r.pr.px }, this.cfg.slipBps);
       const flash = r.li.debt * 1003n / 1000n + 10n;
-      let sent = false;
-      for (const k of [1, 0.98, 0.95, 0.9, 0.8]) {
+      // un intento anterior ya sacó el LP y repagó Revert (19 dic 2026: retiró 90 % del colateral y quedó deuda de XLend):
+      // se sigue desde la deuda residual en lugar de repetir el cierre
+      const resumed = r.pos.liquidity === 0n && r.li.debt === 0n;
+      let sent = resumed;
+      if (resumed) await this.note(`cierre ${tag}: el LP ya está cerrado y Revert repagado · sigue con la deuda que quedó en XLend`);
+      for (const k of resumed ? [] : [1, 0.98, 0.95, 0.9, 0.8]) {
         const tx = this.mgr("deleverage", [{ tokenId: id, liquidity: 0n, withdrawUsdc: BigInt(Math.floor(r.aUsdc * k * 1e6)), sellToken0: sw.sellToken0, swapAmountIn: sw.amountIn, swapMinOut: sw.minOut, close: true, deadline: this.dl() }, flash]);
         try { await this.sim(tx); } catch { continue; }
         const rc = await this.send(`cierre ${tag}: repaga todo y retira ${(k * 100).toFixed(0)} % del colateral de XLend`, tx); sent = true;
@@ -758,7 +762,15 @@ export class NeutralLp2 {
         await this.save(); break;
       }
       if (!sent) throw new Error("ninguna variante de cierre simuló");
-      // deuda residual (polvo): se compra con USDC del colateral
+      // el USDC y las monedas que quedaron en el contrato (lo retirado de XLend menos el flash) repagan primero y vuelven
+      // como colateral: así comprar la deuda residual con colateral no baja la salud de XLend bajo 1 (error 35 de Aave)
+      {
+        const owe = (await this.c(NLP2.DEBT_WETH).balanceOf(m)) > 0n || (await this.c(NLP2.DEBT_CBBTC).balanceOf(m)) > 0n;
+        if (owe && ((await this.c(NLP.WETH).balanceOf(m)) > 0n || (await this.c(NLP.CBBTC).balanceOf(m)) > 0n)) await this.send(`cierre ${tag}: WETH/cbBTC del contrato repagan su deuda`, this.mgr("xlendRepayLeftovers", []));
+        const mu = await this.c(NLP.USDC).balanceOf(m);
+        if (owe && mu > 0n) await this.send(`cierre ${tag}: $${(Number(mu) / 1e6).toFixed(2)} del contrato vuelven a XLend como colateral para comprar la deuda que quedó`, this.mgr("xlendSupply", [NLP.USDC, 0n]));
+      }
+      // deuda residual: se compra con USDC del colateral
       for (let i = 0; i < 2; i++) {
         const pr = await this.prices();
         for (const [tok, debtTok, dec, px, sym] of [[NLP.WETH, NLP2.DEBT_WETH, 18, pr.eth, "WETH"], [NLP.CBBTC, NLP2.DEBT_CBBTC, 8, pr.btc, "cbBTC"]]) {
@@ -775,7 +787,7 @@ export class NeutralLp2 {
       // lo que devolvió el cierre: diferencia de saldo, salvo que otro módulo haya movido USDC de la wallet en esos segundos
       // (15 nov: el DCA tomó $10 a medio cierre); en ese caso vale el capital que tenía la posición
       const ret = Number((await this.c(NLP.USDC).balanceOf(this.me)) - usdcBefore) / 1e6;
-      this.s.closeReturned = ret > r.equity * 0.98 && ret < r.equity * 1.005 ? ret : r.equity;
+      this.s.closeReturned = resumed || (ret > r.equity * 0.98 && ret < r.equity * 1.005) ? ret : r.equity;
       await this.note(`cerrada · devolvió $${this.s.closeReturned.toFixed(2)} · wallet USDC ${ethers.formatUnits(await this.c(NLP.USDC).balanceOf(this.me), 6)} · deuda restante ${ethers.formatEther(debt0)} WETH + ${ethers.formatUnits(debt1, 8)} cbBTC`);
     } catch (e) { await this.note(`cierre ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message).slice(0, 180)}`); }
   }
