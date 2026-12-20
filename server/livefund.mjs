@@ -231,13 +231,14 @@ export class LiveFund {
     if (who === "techo-lento") return tlWallet().address;
     if (who === "bb7") return ethers.getAddress(String(process.env.LIVE_BB7_ACCOUNT || "0xb1a3a235DEeA70E67Df4827c3cE6B9B14a4fa076").toLowerCase());
     if (who === "todas") return todasWallet("long").address; // Jose 2026-12-14: entrar en todas entra a la carrera
+    if (who === "bb5" && process.env.LIVE_BB5_ACCOUNT) return ethers.getAddress(String(process.env.LIVE_BB5_ACCOUNT).toLowerCase()); // Jose 2026-12-20: live de Bollinger 5m ARB
     return null;
   }
   /** true-ish {ok, usd, out}; {ok:false, why, fatal?, sent?}: sent = puede haber salido dinero (no se reintenta). */
   async depositToLive(who, usd) {
     const dest = this.liveDest(who);
     if (!dest) return { ok: false, why: `"${who}" no es un live conocido`, fatal: true };
-    const bad = this.checkDest({ tag: who === "techo-lento" ? "tl-deposito" : who === "todas" ? "todas-deposito" : "bb7-deposito", dest });
+    const bad = this.checkDest({ tag: who === "techo-lento" ? "tl-deposito" : who === "todas" ? "todas-deposito" : who === "bb5" ? "bb5-deposito" : "bb7-deposito", dest });
     if (bad) return { ok: false, why: bad, fatal: true };
     if (this.busy) return { ok: false, why: "el fondeo de lives está ocupado" };
     if (!(usd >= 5)) return { ok: false, why: `monto $${usd} muy chico` };

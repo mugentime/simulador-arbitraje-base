@@ -178,18 +178,19 @@ export class CctpLiveDeposit {
 
   /** Avanza el depósito de `usd` a la cuenta HL `dest` del live `who`. Se llama una vez por vuelta hasta que termina:
    *  {ok:true, usd, out, dest} hecho · {ok:false, why} pendiente (reintenta) · {ok:false, hold:true, why} parado (revisar a mano). */
-  async deposit(who, dest, usd) {
+  /** keepUsd (opcional): se queda en la cuenta HL del bot y no se envía al live (p. ej. la comisión de activación de una cuenta nueva). */
+  async deposit(who, dest, usd, { keepUsd = 0 } = {}) {
     if (this.busy) return { ok: false, why: "depósito en curso" };
     this.busy = true;
     try {
-      const res = await this._deposit(who, dest, usd);
+      const res = await this._deposit(who, dest, usd, keepUsd);
       // ya se quemó en Base: el dinero va en camino, no "sigue en la wallet"
       if (!res.ok && !res.hold && this.s.cur && this.s.cur.step !== "quema") res.inFlight = true;
       return res;
     }
     finally { this.busy = false; await this.save().catch(() => {}); }
   }
-  async _deposit(who, dest, usd) {
+  async _deposit(who, dest, usd, keepUsd = 0) {
     if (this.dry) return { ok: false, fatal: true, why: "la ruta barata está en ensayo (LIVE_DEP_DRY=1)" };
     let r = this.s.cur;
     if (r?.step === "parado") return { ok: false, hold: true, why: `el envío del ${new Date(r.at0).toISOString().slice(0, 16)} quedó parado en "${r.stopAt}": ${r.why}` };
@@ -199,7 +200,7 @@ export class CctpLiveDeposit {
       const amt = toUnits(usd);
       if (amt < 5_000_000n) return { ok: false, why: `monto $${usd.toFixed(2)} menor a $5` };
       if ((await this.bal("base", USDC.base)) < amt) return { ok: false, why: "falta USDC en Base" };
-      r = this.s.cur = { who, dest, usd: Number(amt) / 1e6, amt: amt.toString(), step: "quema", at0: Date.now() };
+      r = this.s.cur = { who, dest, usd: Number(amt) / 1e6, amt: amt.toString(), step: "quema", at0: Date.now(), ...(keepUsd > 0 ? { keep: +keepUsd.toFixed(2) } : {}) };
       await this.save();
     }
     const amt = BigInt(r.amt), stop = async (why) => { r.step = "parado"; r.why = why; await this.save(); await this.note(`${r.who}: PARADO en "${r.stopAt}" · ${why} · no se repite: revisar a mano`); return { ok: false, hold: true, why }; };
@@ -259,7 +260,7 @@ export class CctpLiveDeposit {
       r.stopAt = "envío a la cuenta del live (Hyperliquid)";
       const [meMode, destMode] = await Promise.all([this.hlMode(this.me), this.hlMode(r.dest)]);
       if (meMode === null) return { ok: false, why: "no se pudo leer el modo de la cuenta de Hyperliquid del bot" };
-      r.sendUsd = cents(BigInt(r.net ?? r.amt)); // lo acreditado, al centavo hacia abajo (la fracción de centavo se queda)
+      r.sendUsd = +(cents(BigInt(r.net ?? r.amt)) - (r.keep ?? 0)).toFixed(2); // lo acreditado, al centavo hacia abajo (la fracción de centavo se queda), menos lo que se queda (keep)
       const plan = hlSendPlan(meMode, destMode, r.dest, r.sendUsd, UNIFIED(meMode) ? await this.usdcToken() : null);
       try {
         const res = await this.hl().ex[plan.how](plan.args);

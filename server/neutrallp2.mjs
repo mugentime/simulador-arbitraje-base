@@ -126,6 +126,15 @@ export function fixDeposit1115(s) {
   return true;
 }
 
+/** "bb5:31:0x…@bb5-1220" → { who, usd, dest, tag } o null (pura). */
+export function parseLiveOnce(v) {
+  const m = String(v ?? "").trim().match(/^([a-z0-9-]+):(\d+(?:\.\d+)?):(0x[0-9a-fA-F]{40})@([A-Za-z0-9_.-]+)$/);
+  if (!m) return null;
+  const usd = Number(m[2]);
+  if (!(usd >= 5 && usd <= 500)) return null;
+  return { who: m[1].toLowerCase(), usd, dest: ethers.getAddress(m[3].toLowerCase()), tag: m[4] };
+}
+
 export class NeutralLp2 {
   /** peer: instancia de la v1 (NeutralLp); si existe se usa su proveedor, que ya maneja RPC privados y cambio por fallas. */
   constructor({ executor, provider, store, diag, peer, arcadia, beefy, lives }) {
@@ -468,7 +477,7 @@ export class NeutralLp2 {
       return false;
     }
     // depósito del día dirigido a la original, a la arcadia o a la beefy-op: mismo calendario, mismo fondeo y misma cuenta de lo que queda debiendo
-    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op" || cfg.addTo === "techo-lento" || cfg.addTo === "bb7" || cfg.addTo === "todas") {
+    if (cfg.addTo === "original" || cfg.addTo === "arcadia" || cfg.addTo === "beefy-op" || cfg.addTo === "techo-lento" || cfg.addTo === "bb7" || cfg.addTo === "todas" || cfg.addTo === "bb5") {
       const done = await this.addToPeer(target, inWallet, cfg.addTo);
       if (done !== null) return done;
       // el destino no puede recibir y el depósito cae a la espejo: eso sí necesita la espejo en rango
@@ -536,7 +545,7 @@ export class NeutralLp2 {
   /** Manda el depósito del día a la original, a la arcadia o a la beefy-op (`who`). true = hecho; false = pospuesto (reintenta); null = esa
    *  posición no puede recibir (contrato anterior o sin posición) y el depósito entra a la espejo, con aviso. */
   async addToPeer(target, inWallet, who = "original") {
-    const live = who === "techo-lento" || who === "bb7" || who === "todas";
+    const live = who === "techo-lento" || who === "bb7" || who === "todas" || who === "bb5";
     const cfg = this.cfg, now = Date.now(), p = live ? this.livePeer(who) : who === "arcadia" ? this.arcadia : who === "beefy-op" ? this.beefy : this.peer;
     this.s.lastCompoundTry = now;
     const res = p?.depositFromWallet ? await p.depositFromWallet(Math.min(target, inWallet)) : { ok: false, why: `la ${who} no está activa`, fatal: true };
@@ -725,6 +734,7 @@ export class NeutralLp2 {
    *  y avanza un envío a un live ya empezado. Con NLP_ADD_TO=espejo no hay a dónde mandarlo: lo avisa una vez al día. */
   async depositWhileClosed() {
     const cfg = this.cfg, now = Date.now();
+    if (await this.liveOnce().catch((e) => { this.note(`envío único: error ${(e.shortMessage || e.message || String(e)).slice(0, 160)}`); return true; })) return;
     if (this.liveInFlight()) { await this.addToPeer(this.addTarget, 0, this.cheap.s.cur.who).catch((e) => this.note(`depósito a ${this.cheap.s.cur?.who}: error ${(e.shortMessage || e.message || String(e)).slice(0, 160)}`)); return; }
     if (!(cfg.addUsd > 0)) return;
     if (!this.closedDeposits) {
@@ -738,6 +748,32 @@ export class NeutralLp2 {
       await this.note(`cerrada${this.s.closeReturned != null ? ` · devolvió $${this.s.closeReturned.toFixed(2)}` : ""} · depósito del día → ${cfg.addTo} ($${this.addTarget} cada ${cfg.addEveryH} h) · próximo ${new Date(Math.max(now, dueAt)).toISOString().slice(0, 16).replace("T", " ")} UTC · USDC en la wallet $${usdc.toFixed(2)} (≈ ${Math.floor(usdc / Math.max(1, cfg.addUsd))} depósitos)`);
     }
     if (now >= dueAt) await this.addCapital(null);
+  }
+
+  /** Envío único del USDC de la wallet a la cuenta de Hyperliquid de un live (Jose 2026-12-20: "Inicia un live del bollinger 5m arb
+   *  toma el minimo necesario de espejo"; con la espejo cerrada, su dinero está en la wallet). LIVE_ONCE="quién:usd:cuenta@etiqueta"
+   *  (p. ej. "bb5:31:0x…@bb5-1220"); LIVE_ONCE_KEEP_USD (1) se queda en la cuenta HL del bot para la activación de la cuenta nueva.
+   *  Va por la ruta barata (CCTP) y una sola vez por etiqueta; no toca el calendario ni el contador del depósito del día.
+   *  true = está trabajando (el depósito del día espera esta vuelta); false = nada que hacer. */
+  async liveOnce() {
+    const spec = parseLiveOnce(process.env.LIVE_ONCE);
+    if (!spec) return false;
+    const done = (this.s.liveOnce ??= {});
+    if (done[spec.tag]?.done || done[spec.tag]?.parado) return false;
+    const cur = this.cheap?.s?.cur;
+    if (cur && cur.who !== spec.who) return false; // otro envío (el depósito del día) va en camino: espera a que termine
+    if (!this.cheap) return false;
+    const keep = Number(process.env.LIVE_ONCE_KEEP_USD ?? 1);
+    const r = await this.cheap.deposit(spec.who, spec.dest, spec.usd, { keepUsd: keep > 0 ? keep : 0 });
+    if (r.ok) {
+      done[spec.tag] = { done: Date.now(), usd: r.usd, dest: spec.dest }; await this.save();
+      await this.note(`envío único ${spec.tag}: HECHO · $${r.usd.toFixed(2)} a la cuenta de Hyperliquid de ${spec.who} ${spec.dest}${keep > 0 ? ` · $${keep.toFixed(2)} se quedan en la cuenta HL del bot (activación)` : ""}`);
+      return false;
+    }
+    if (r.hold) { done[spec.tag] = { parado: Date.now(), why: r.why }; await this.save(); await this.note(`envío único ${spec.tag}: PARADO · ${r.why} · revisar a mano`); return false; }
+    if (r.fatal) { if (Date.now() - (this.s.liveOnceNoteAt ?? 0) > 3600_000) { this.s.liveOnceNoteAt = Date.now(); await this.note(`envío único ${spec.tag}: no sale · ${r.why}`); } return false; }
+    if (this.s.liveOnceWhy !== r.why) { this.s.liveOnceWhy = r.why; await this.save(); await this.note(`envío único ${spec.tag} → ${spec.who}: ${r.why}`); }
+    return true;
   }
 
   /** Termina un cierre que quedó a medias (Jose, 20 dic 2026: "Retira todo de espejo"). El 19 dic el primer paso de closeAll sí
