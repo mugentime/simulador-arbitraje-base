@@ -152,6 +152,7 @@ export class NeutralLp2 {
       slipBps: Number(env("SLIP_BPS", 80)),
       minEth: ethers.parseEther(String(env("MIN_ETH", "0.002"))),
       close: process.env.NLP2_CLOSE || null, // etiqueta: cierra todo y deja USDC/WETH/cbBTC en la wallet
+      finishClose: process.env.NLP2_FINISH_CLOSE || null, // etiqueta: termina un cierre que quedó a medias (NFT ya fuera de Revert) y saca todo a la wallet
       compoundUsd: Number(env("COMPOUND_USD", 10)), // comisiones por cobrar que disparan el re-apalancamiento (0 = apagado)
       compoundCooldownMin: Number(env("COMPOUND_COOLDOWN_MIN", 10)),
       addUsd: Number(process.env.NLP2_ADD_USD ?? 0), // depósito periódico de capital (0 = apagado)
@@ -229,7 +230,8 @@ export class NeutralLp2 {
     this.busy = true;
     try {
       await this.ensureManager();
-      if (this.cfg.close && this.s.tokenId && !this.s.runs[`close:${this.cfg.close}`]?.done) { await this.closeAll(this.cfg.close); if (!this.s.closed) return; }
+      if (this.cfg.finishClose && this.s.tokenId && !this.s.closed && !this.s.runs[`finish:${this.cfg.finishClose}`]?.done) { await this.finishClose(this.cfg.finishClose); if (!this.s.closed) return; }
+      if (this.cfg.close && this.s.tokenId && !this.s.closed && !this.s.runs[`close:${this.cfg.close}`]?.done) { await this.closeAll(this.cfg.close); if (!this.s.closed) return; }
       await this.renewManager();
       if (this.s.closed && this.cfg.tag && !this.s.runs[this.cfg.tag]?.done) {
         this.s.baseUsd ??= this.s.entry?.usd ?? this.cfg.usd;
@@ -736,6 +738,58 @@ export class NeutralLp2 {
       await this.note(`cerrada${this.s.closeReturned != null ? ` · devolvió $${this.s.closeReturned.toFixed(2)}` : ""} · depósito del día → ${cfg.addTo} ($${this.addTarget} cada ${cfg.addEveryH} h) · próximo ${new Date(Math.max(now, dueAt)).toISOString().slice(0, 16).replace("T", " ")} UTC · USDC en la wallet $${usdc.toFixed(2)} (≈ ${Math.floor(usdc / Math.max(1, cfg.addUsd))} depósitos)`);
     }
     if (now >= dueAt) await this.addCapital(null);
+  }
+
+  /** Termina un cierre que quedó a medias (Jose, 20 dic 2026: "Retira todo de espejo"). El 19 dic el primer paso de closeAll sí
+   *  entró (repagó Revert, sacó la NFT y su liquidez, retiró 90 % del USDC de XLend), pero la compra de la deuda residual falló
+   *  ("35": salud de XLend bajo su umbral, porque retiraba USDC con deuda viva) y los reintentos ya no simulaban el primer paso.
+   *  Aquí, sin flashloan: (1) repaga con el WETH/cbBTC que quedó en el contrato; (2) vuelve a poner en XLend el USDC del contrato,
+   *  así comprar la deuda no baja la salud; (3) compra cada deuda residual con USDC (trimDebt, mínimo = la deuda); (4) retira todo
+   *  el colateral de XLend y (5) manda USDC, WETH y cbBTC a la wallet. Cada transacción se simula antes de enviarse. */
+  async finishClose(tag) {
+    const run = (this.s.runs[`finish:${tag}`] ??= { tries: 0 });
+    if (run.tries >= 3) return; run.tries++;
+    const m = this.s.manager, id = this.s.tokenId;
+    const TOK = { usdc: NLP.USDC, weth: NLP.WETH, cbbtc: NLP.CBBTC, d0: NLP2.DEBT_WETH, d1: NLP2.DEBT_CBBTC, a: NLP2.A_USDC };
+    const state = async () => {
+      const pr = await this.prices();
+      const v = await Promise.all(Object.values(TOK).map((t) => this.c(t).balanceOf(m)));
+      const s = Object.fromEntries(Object.keys(TOK).map((k, i) => [k, v[i]]));
+      return { ...s, pr };
+    };
+    const usd = (s) => ({ d0: Number(s.d0) / 1e18 * s.pr.eth, d1: Number(s.d1) / 1e8 * s.pr.btc, a: Number(s.a) / 1e6, usdc: Number(s.usdc) / 1e6, weth: Number(s.weth) / 1e18 * s.pr.eth, cbbtc: Number(s.cbbtc) / 1e8 * s.pr.btc });
+    const txt = (s) => { const u = usd(s); return `deuda XLend ${ethers.formatEther(s.d0)} WETH ($${u.d0.toFixed(2)}) + ${ethers.formatUnits(s.d1, 8)} cbBTC ($${u.d1.toFixed(2)}) · colateral XLend $${u.a.toFixed(2)} · en el contrato USDC $${u.usdc.toFixed(2)}, WETH $${u.weth.toFixed(2)}, cbBTC $${u.cbbtc.toFixed(2)}`; };
+    try {
+      const li = await this.c(NLP.VAULT).loanInfo(id).catch(() => null);
+      if (li && li.debt > 0n) throw new Error(`la NFT #${id} sigue con deuda en Revert ($${(Number(li.debt) / 1e6).toFixed(2)}): el primer paso del cierre no entró (usa NLP2_CLOSE con otra etiqueta)`);
+      const wallet0 = await Promise.all([TOK.usdc, TOK.weth, TOK.cbbtc].map((t) => this.c(t).balanceOf(this.me)));
+      let s = await state();
+      await this.note(`terminar cierre ${tag} (${run.tries}/3): estado · ${txt(s)}`);
+      if ((s.d0 > 0n && s.weth > 0n) || (s.d1 > 0n && s.cbbtc > 0n)) {
+        await this.send(`terminar cierre ${tag}: repaga deuda con el WETH/cbBTC del contrato`, this.mgr("xlendRepayLeftovers", []));
+        s = await state();
+      }
+      for (let i = 0; i < 3 && (s.d0 > 0n || s.d1 > 0n); i++) {
+        if (s.usdc > 0n) { await this.send(`terminar cierre ${tag}: pone en XLend $${usd(s).usdc.toFixed(2)} de USDC del contrato`, this.mgr("xlendSupply", [TOK.usdc, 0n])); s = await state(); }
+        for (const [tok, d, dec, px, sym] of [[TOK.weth, s.d0, 18, s.pr.eth, "WETH"], [TOK.cbbtc, s.d1, 8, s.pr.btc, "cbBTC"]]) {
+          if (d <= 0n) continue;
+          const pay = (Number(d) / 10 ** dec) * px * 1.02 + 0.05;
+          await this.send(`terminar cierre ${tag}: compra ${ethers.formatUnits(d, dec)} ${sym} con $${pay.toFixed(2)} del colateral y repaga`, this.mgr("trimDebt", [tok, BigInt(Math.ceil(pay * 1e6)), i === 0 ? d : 0n]));
+        }
+        s = await state();
+      }
+      if (s.d0 > 0n || s.d1 > 0n) throw new Error(`queda deuda · ${txt(s)}`);
+      if (s.a > 0n) await this.send(`terminar cierre ${tag}: retira todo el colateral de XLend ($${usd(s).a.toFixed(2)})`, this.mgr("xlendWithdraw", [TOK.usdc, ethers.MaxUint256]));
+      for (const t of [TOK.usdc, TOK.weth, TOK.cbbtc]) if ((await this.c(t).balanceOf(m)) > 0n) await this.send(`terminar cierre ${tag}: saldo a la wallet`, this.mgr("sweep", [t, 0n]));
+      const pr = await this.prices();
+      const w1 = await Promise.all([TOK.usdc, TOK.weth, TOK.cbbtc].map((t) => this.c(t).balanceOf(this.me)));
+      const gotUsdc = Number(w1[0] - wallet0[0]) / 1e6, gotEth = Number(w1[1] - wallet0[1]) / 1e18 * pr.eth, gotBtc = Number(w1[2] - wallet0[2]) / 1e8 * pr.btc;
+      run.done = true; this.s.closed = true;
+      if (this.cfg.close) (this.s.runs[`close:${this.cfg.close}`] ??= {}).done = true;
+      this.s.closeReturned = +(gotUsdc + gotEth + gotBtc).toFixed(2);
+      await this.note(`cerrada · devolvió $${this.s.closeReturned.toFixed(2)} (USDC $${gotUsdc.toFixed(2)} + WETH $${gotEth.toFixed(2)} + cbBTC $${gotBtc.toFixed(2)}) · sin deuda en XLend ni en Revert`);
+      await this.save();
+    } catch (e) { await this.note(`terminar cierre ${tag} falló (${run.tries}/3) · ${(e.shortMessage || e.message || String(e)).slice(0, 220)}`); }
   }
 
   /** Cierra todo: repaga Revert, saca el NFT, cada moneda repaga su deuda (swap del sobrante hacia la otra), retira el USDC; saldos al dueño. */
