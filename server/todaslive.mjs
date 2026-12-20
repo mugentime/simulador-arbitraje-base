@@ -40,6 +40,8 @@ export const CFG = {
   minLeg: Number(E("MIN_LEG_USD", "11.9")),
   maxCoins: Number(E("MAX_COINS", "0")), // 0 = sin tope (el máximo que permita la cuenta)
   slip: Number(E("SLIP", "0.01")),
+  retries: Math.max(1, Number(E("RETRIES", "3"))), // intentos por orden de entrada o cierre, cada uno con precio fresco
+  orphanClose: E("HUERFANAS_CERRAR", "1") === "1", // cierra a mercado lo que Hyperliquid tiene de más frente a los lotes del bot
   everyS: Math.max(5, Number(E("EVERY_S", "15"))),
   startNow: E("START_NOW", "1") === "1",
   minEq: Number(E("MIN_EQUITY_USD", "40")),
@@ -194,12 +196,33 @@ export class Todas {
     log(`TODAS ${w}: pasé $${a.spotFree.toFixed(2)} de spot a perp`);
   }
 
-  async openLeg(w, coin, side, usd, mids, fixedSz = null) {
-    const m = this.meta.get(coin), px = Number(mids[coin]);
+  /** Precio medio de ahora (no el de la lectura del inicio del ciclo, que en una tanda tiene ≈ 2 min por el escaneo de volatilidad). */
+  async freshPx(coin, fallback) {
+    if (!CFG.live) return Number(fallback);
+    try { const p = Number((await this.info.allMids())[coin]); if (p > 0) return p; } catch (e) { log(`TODAS ERROR precio ${coin}: ${e.message}`); }
+    return Number(fallback);
+  }
+  /** Orden IOC con reintentos: cada intento vuelve a leer el precio y pone el límite a ±mult·SLIP de ese precio. */
+  async orderRetry(w, coin, isBuy, sz, refPx, mult, reduceOnly, label) {
+    let lastErr = null;
+    for (let i = 0; i < CFG.retries; i++) {
+      const px = i === 0 && refPx > 0 ? refPx : await this.freshPx(coin, refPx);
+      try {
+        const f = await this.order(w, coin, isBuy, sz, isBuy ? px * (1 + mult * CFG.slip) : px * (1 - mult * CFG.slip), reduceOnly);
+        if (f.sz > 0) { if (i > 0) log(`TODAS REINTENTO ${label} ${coin} ${w}: entró al intento ${i + 1}`); return f; }
+        lastErr = new Error("sin llenado");
+      } catch (e) { lastErr = e; }
+      log(`TODAS ERROR ${label} ${coin} ${w} (intento ${i + 1} de ${CFG.retries}): ${lastErr.message}`);
+      if (i + 1 < CFG.retries) await new Promise((r) => setTimeout(r, 800));
+    }
+    return { sz: 0, px: null, err: lastErr };
+  }
+  async openLeg(w, coin, side, usd, refPx, fixedSz = null) {
+    const m = this.meta.get(coin), px = Number(refPx);
     const sz = fixedSz ?? sizeUp(usd, px, m.szDec); // el short lleva exactamente el tamaño del long (mismo nocional, sin redondeo extra)
     if (!CFG.live) return { sz, px, sim: true };
     await this.setLev(w, coin);
-    return this.order(w, coin, side > 0, sz, side > 0 ? px * (1 + CFG.slip) : px * (1 - CFG.slip));
+    return this.orderRetry(w, coin, side > 0, sz, px, 1, false, "entrada");
   }
   /** Abre una operación (long en L, short en S). Si una pierna no entra, cierra la otra (nunca queda una sola sin querer). */
   async openOp(coin, tanda, usd, mids, why) {
@@ -207,15 +230,25 @@ export class Todas {
     if (!m || m.delisted || !(px > 0)) { this.s.omitidas++; log(`TODAS OMITE ${coin}: sin precio o fuera de Hyperliquid`); return false; }
     if (sizeUp(usd, px, m.szDec) * px > usd * 2) { this.s.omitidas++; log(`TODAS OMITE ${coin}: el paso de tamaño deja la pierna en más del doble de $${usd.toFixed(2)}`); return false; }
     let a = null, b = null;
-    try { a = await this.openLeg("L", coin, 1, usd, mids); } catch (e) { log(`TODAS ERROR entrada ${coin} L: ${e.message}`); }
+    const px0 = await this.freshPx(coin, px); // precio de este momento, no el del inicio del ciclo
+    try { a = await this.openLeg("L", coin, 1, usd, px0); } catch (e) { log(`TODAS ERROR entrada ${coin} L: ${e.message}`); }
     if (!(a?.sz > 0)) { this.s.omitidas++; log(`TODAS OMITE ${coin}: el long no entró`); return false; }
-    try { b = await this.openLeg("S", coin, -1, a.sz * a.px, mids, a.sz); } catch (e) { log(`TODAS ERROR entrada ${coin} S: ${e.message}`); }
+    // el corto toma como referencia el precio al que llenó el largo (lo más fresco que hay); los reintentos leen el precio de nuevo
+    try { b = await this.openLeg("S", coin, -1, a.sz * a.px, a.px, a.sz); } catch (e) { log(`TODAS ERROR entrada ${coin} S: ${e.message}`); }
+    const op = `${tanda.id}:${coin}:${this.s.nextId++}`, t = Date.now();
     if (!(b?.sz > 0)) {
       this.s.omitidas++; log(`TODAS OMITE ${coin}: el short no entró; cierro el long`);
-      if (CFG.live) await this.order("L", coin, false, a.sz, Number(mids[coin]) * (1 - 2 * CFG.slip), true).catch((e) => log(`TODAS ERROR cerrar long suelto ${coin}: ${e.message}`));
+      if (!CFG.live) return false;
+      const c = await this.orderRetry("L", coin, false, a.sz, await this.freshPx(coin, a.px), 2, true, "cerrar long suelto");
+      const left = r6(a.sz - (c.sz || 0));
+      if (left * a.px >= 0.01) {
+        // no se pudo cerrar: queda como lote del bot (trailing y plazo lo manejan) y se avisa; nunca queda una pierna sin dueño
+        this.s.lots.push({ op, coin, w: "L", side: 1, sz: left, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true, suelto: true });
+        this.s.ops[op] = { coin, tanda: tanda.id, usd, t, reopen_at: null };
+        log(`TODAS SUELTO ${coin} L ${J({ op, sz: left, entrada: a.px, motivo: "no se pudo cerrar el largo tras fallar el corto; lo maneja el bot como lote" })}`);
+      }
       return false;
     }
-    const op = `${tanda.id}:${coin}:${this.s.nextId++}`, t = Date.now();
     this.s.lots.push({ op, coin, w: "L", side: 1, sz: a.sz, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true });
     this.s.lots.push({ op, coin, w: "S", side: -1, sz: b.sz, entry: b.px, peak: b.px, t, tanda: tanda.id, open: true });
     this.s.ops[op] = { coin, tanda: tanda.id, usd, t, reopen_at: null };
@@ -227,8 +260,7 @@ export class Todas {
     const px = Number(mids[l.coin]);
     let f = { sz: l.sz, px };
     if (CFG.live) {
-      try { f = await this.order(l.w, l.coin, l.side < 0, l.sz, l.side > 0 ? px * (1 - 2 * CFG.slip) : px * (1 + 2 * CFG.slip), true); }
-      catch (e) { log(`TODAS ERROR cierre ${l.coin} ${l.w} (${motivo}): ${e.message}`); return false; }
+      f = await this.orderRetry(l.w, l.coin, l.side < 0, l.sz, await this.freshPx(l.coin, px), 2, true, `cierre (${motivo})`);
       if (!(f.sz > 0)) return false;
     }
     const sz = Math.min(f.sz, l.sz), pnl = (f.px - l.entry) * sz * l.side;
@@ -241,6 +273,19 @@ export class Todas {
     return done;
   }
 
+  /** Cierra a mercado (reduce-only) lo que Hyperliquid tiene de más frente a los lotes. Avisa una vez por moneda y tamaño. */
+  async closeOrphans(mids) {
+    if (!CFG.live) return;
+    this.s.huerfanas ??= 0; this.s.orphanSeen ??= {};
+    for (const o of this.orphans ?? []) {
+      const k = `${o.w}:${o.coin}:${o.sz}`, px = Number(mids[o.coin]);
+      if (!this.s.orphanSeen[k]) { this.s.orphanSeen[k] = Date.now(); log(`TODAS HUERFANA ${o.coin} ${o.w} ${J({ sz: o.sz, lado: o.side > 0 ? "long" : "short", usd: r6(o.sz * px), signos_distintos: o.signos_distintos, cerrar: CFG.orphanClose })}`); }
+      if (!CFG.orphanClose || o.signos_distintos) continue;
+      if (o.sz * px < 10) { continue; } // Hyperliquid pide $10 por orden
+      const f = await this.orderRetry(o.w, o.coin, o.side < 0, o.sz, await this.freshPx(o.coin, px), 2, true, "cerrar huérfana");
+      if (f.sz > 0) { this.s.huerfanas++; log(`TODAS HUERFANA CERRADA ${o.coin} ${o.w} ${J({ sz: f.sz, px: f.px })}`); delete this.s.orphanSeen[k]; }
+    }
+  }
   /** Lotes contra Hyperliquid: si la posición real es menor, los lotes más viejos se dan por cerrados fuera del bot. */
   reconcile(st) {
     if (!CFG.live) return;
@@ -256,6 +301,16 @@ export class Todas {
           const c = Math.min(gap, l.sz); l.sz = r6(l.sz - c); gap -= c;
           if (l.sz <= 1e-12) { l.open = false; l.motivo = "fuera del bot"; l.salida_t = Date.now(); this.s.liq++; }
         }
+      }
+    }
+    // al revés: Hyperliquid tiene MÁS que los lotes (pierna huérfana, sin dueño en el bot)
+    this.orphans = [];
+    for (const w of ["L", "S"]) {
+      for (const [coin, p] of st[w].pos) {
+        const want = lotSum(this.s.lots, coin, w), have = p.szi;
+        const extra = Math.sign(have) === Math.sign(want) || want === 0 ? Math.abs(have) - Math.abs(want) : Math.abs(have);
+        if (extra <= 1e-9) continue;
+        this.orphans.push({ w, coin, sz: r6(extra), side: Math.sign(have), signos_distintos: want !== 0 && Math.sign(have) !== Math.sign(want) });
       }
     }
   }
@@ -274,6 +329,7 @@ export class Todas {
     const { top, coins } = pickCoins(vols, plan.n);
     const tanda = { id: new Date(now).toISOString().slice(0, 13), t: now, deadline: now + CFG.holdH * H, coins, legUsd: plan.legUsd, eqSide };
     this.s.tandas.push(tanda); if (this.s.tandas.length > 60) this.s.tandas.splice(0, this.s.tandas.length - 60);
+    mids = (await this.info.allMids().catch(() => null)) ?? mids; // el escaneo tarda ≈ 2 min: precios nuevos antes de las órdenes
     log(`TODAS TANDA ${J({ id: tanda.id, why, monedas: coins, n: plan.n, usd_por_pierna: r6(plan.legUsd), equity_por_cartera: r6(eqSide), universo: uni.length, top: top.length, vence: new Date(tanda.deadline).toISOString() })}`);
     for (const coin of coins) {
       const need = (plan.legUsd / CFG.lev) * 1.05;
@@ -311,6 +367,7 @@ export class Todas {
       await this.sweepSpot("S", S).catch((e) => log(`TODAS ERROR spot→perp S: ${e.message}`));
       await this.refreshLedger().catch((e) => log(`TODAS ERROR ledger: ${e.message}`));
       this.reconcile(st);
+      await this.closeOrphans(mids).catch((e) => log(`TODAS ERROR huérfanas: ${e.message}`));
       let opClosed = false;
 
       // 1) parar todo
@@ -384,7 +441,7 @@ export class Todas {
       proxima_tanda: last ? new Date(nextTanda(last.t)).toISOString() : "al llegar el dinero",
       operaciones_abiertas: ops.size, piernas_abiertas: open.length, max_operaciones_abiertas: this.s.maxOpen,
       piernas_cerradas: closed.length, piernas_trailing: closed.filter((c) => c.motivo.startsWith("trailing")).length, piernas_plazo: closed.filter((c) => c.motivo.startsWith("plazo")).length,
-      pnl_bruto_cerrado_usd: r6(closed.reduce((a, c) => a + c.pnl_bruto_usd, 0)), transferencias: this.s.transfers, omitidas: this.s.omitidas, fuera_del_bot: this.s.liq,
+      pnl_bruto_cerrado_usd: r6(closed.reduce((a, c) => a + c.pnl_bruto_usd, 0)), transferencias: this.s.transfers, omitidas: this.s.omitidas, fuera_del_bot: this.s.liq, huerfanas_cerradas: this.s.huerfanas ?? 0, huerfanas_abiertas: (this.orphans ?? []).length,
       margen_vs_mant: { L: rL, S: rS }, margen_min_vs_mant: this.s.minRatio, libre_usd: { L: r6(st.L.free), S: r6(st.S.free) }, modo: { L: st.L.mode, S: st.S.mode },
     };
     if (now - (this.s.lastSummary ?? 0) > H) { this.s.lastSummary = now; const { depositos: _d, ...short } = s; log(`TODAS RESUMEN ${J(short)}`); }
