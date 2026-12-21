@@ -493,6 +493,61 @@ USDC_TOKEN = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054"
 _env_aviso = [0]
 
 
+# RETIRO A LA WALLET (Jose 2026-12-21: "cierralas y libera el capital para los depositos diarios"). Con CLOSE_ALL=1, cuando ya no
+# quedan lotes, posiciones ni órdenes, retira TODO el USDC de la cuenta a RETIRAR_A en Arbitrum por el puente oficial de
+# Hyperliquid (withdraw3; Hyperliquid cobra $1 fijo y llega en minutos). Ahí el fondeo del worker lo trae a Base cuando el
+# depósito del día lo necesite. Una sola vez por RETIRAR_ID: marca el intento antes y solo reintenta si en 10 min el ledger no
+# muestra el retiro. Log "RETIRO HECHO".
+RETIRAR_A = (os.environ.get("RETIRAR_A", "") or "").strip()
+RETIRAR_ID = (os.environ.get("RETIRAR_ID", "") or "").strip()
+_ret_aviso = [0]
+
+
+def retirar_todo(acc):
+    if not (RETIRAR_A and RETIRAR_ID):
+        return
+    R = st.setdefault("retiros", {})
+    r = R.get(RETIRAR_ID, {})
+    if r.get("hecho") or time.time() - r.get("fallo", 0) < 600:
+        return  # tras un rechazo espera 10 min antes de reintentar
+    def aviso(m):
+        if time.time() - _ret_aviso[0] > 3600:
+            _ret_aviso[0] = time.time()
+            log(m)
+    if not (RETIRAR_A.startswith("0x") and len(RETIRAR_A) == 42):
+        return aviso(f"ERROR RETIRO {RETIRAR_ID}: destino inválido {RETIRAR_A}")
+    if not CLOSE_ALL:
+        return aviso(f"RETIRO {RETIRAR_ID} esperando: pon CLOSE_ALL=1 para cerrar todo primero")
+    if r.get("intento"):
+        refresh_ledger(force=True)
+        hit = [m for m in st.get("ledger", {}).get("movs", []) if m["tipo"] == "withdraw" and m["t"] >= r["intento"] - 60_000]
+        if hit:
+            R[RETIRAR_ID] = {**r, "hecho": hit[0]["t"], "hash": hit[0]["hash"]}
+            save()
+            log(f"RETIRO HECHO ${-hit[0]['usd']:.2f} a {RETIRAR_A} en Arbitrum ({RETIRAR_ID}; confirmado en el ledger)")
+            return
+        if time.time() * 1000 - r["intento"] < 600_000:
+            return
+    oo = retry(info.post, "/info", {"type": "frontendOpenOrders", "user": ME}) or []
+    if st["lots"] or any(abs(v) > 0 for v in acc["pos"].values()) or oo:
+        return aviso(f"RETIRO {RETIRAR_ID} esperando: quedan {len(st['lots'])} lotes, posiciones u órdenes abiertas")
+    amt = math.floor(acc["equity"] * 100) / 100
+    if amt < 5:
+        return aviso(f"RETIRO {RETIRAR_ID}: saldo insuficiente (${acc['equity']:.2f})")
+    R[RETIRAR_ID] = {"intento": int(time.time() * 1000), "monto": amt, "a": RETIRAR_A}
+    save()
+    resp = exchange().withdraw_from_bridge(amt, RETIRAR_A)
+    if isinstance(resp, dict) and resp.get("status") == "ok":
+        R[RETIRAR_ID] = {**R[RETIRAR_ID], "hecho": int(time.time() * 1000)}
+        save()
+        log(f"RETIRO HECHO ${amt:.2f} a {RETIRAR_A} en Arbitrum ({RETIRAR_ID}; withdraw3, llegan ≈ ${amt - 1:.2f})")
+        refresh_ledger(force=True)
+    else:
+        R[RETIRAR_ID] = {"fallo": time.time()}  # rechazado: no salió nada; reintenta en 10 min
+        save()
+        log(f"ERROR RETIRO {RETIRAR_ID}: {json.dumps(resp)[:200]}")
+
+
 def enviar_unico(acc):
     """Manda ENVIAR_USD a ENVIAR_A una sola vez por ENVIAR_ID. Espera a tener margen libre ≥ monto + $20. Nunca dos veces:
     marca el intento antes de enviar y, si un intento quedó sin respuesta, lo da por hecho solo si el ledger trae el envío."""
@@ -579,6 +634,11 @@ while True:
             eq = acc["equity"]
         mids = retry(info.all_mids)
         manage(acc, mids)
+        if st["capital_base"] and CLOSE_ALL and RETIRAR_A:
+            try:
+                retirar_todo(account())
+            except Exception as e:
+                log(f"ERROR RETIRO {RETIRAR_ID}: {e}")
 
         # señales: una vez por vela, ~8 s después del cierre
         now = int(time.time() * 1000)
