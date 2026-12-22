@@ -30,18 +30,37 @@ function rpcFor(chain) {
   };
 }
 
-async function approvalLogs(rpc, me) {
+const BLOCKS_PER_DAY = { base: 43_200, optimism: 43_200, arbitrum: 345_600 };
+const LOOKBACK_DAYS = { base: 150, optimism: 150, arbitrum: 30 };
+const scanned = new Map(); // cadena → { to, logs }: lo ya leído en este proceso (las corridas siguientes solo leen lo nuevo)
+const raw = async (url, method, params) => {
+  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(30_000) });
+  const j = await r.json(); if (j.error) throw new Error(j.error.message); return j.result;
+};
+/** Eventos Approval(owner = me) por ventanas de bloques que se achican si el nodo pide un rango menor. Usa los nodos
+ *  públicos de la cadena (el plan de Alchemy limita eth_getLogs a rangos de pocos bloques). */
+async function approvalLogs(chain, me) {
   const topics = [APPROVAL, pad(me)];
-  try { return await rpc("eth_getLogs", [{ fromBlock: "0x0", toBlock: "latest", topics }]); }
-  catch {
-    // rango completo rechazado: hacia atrás en ventanas de 100k bloques (hasta 40)
-    const head = Number(await rpc("eth_blockNumber", [])); const out = [];
-    for (let hi = head, i = 0; hi > 0 && i < 40; hi -= 100_000, i++) {
-      const lo = Math.max(0, hi - 99_999);
-      out.push(...(await rpc("eth_getLogs", [{ fromBlock: "0x" + lo.toString(16), toBlock: "0x" + hi.toString(16), topics }])));
-    }
-    return out;
+  const prev = scanned.get(chain);
+  let last;
+  for (const url of (CHAINS[chain]?.rpcs ?? []).slice(0, 3)) {
+    try {
+      const head = Number(await raw(url, "eth_blockNumber", [])) - 30;
+      const from = prev ? prev.to + 1 : Math.max(0, head - LOOKBACK_DAYS[chain] * BLOCKS_PER_DAY[chain]);
+      const out = prev ? [...prev.logs] : [];
+      let win = 500_000, lo = from, calls = 0;
+      while (lo <= head) {
+        const hi = Math.min(head, lo + win - 1);
+        try { out.push(...(await raw(url, "eth_getLogs", [{ fromBlock: "0x" + lo.toString(16), toBlock: "0x" + hi.toString(16), topics }]))); lo = hi + 1; }
+        catch (e) { if (win > 2_000 && /range|limit|exceed|too many|large|10,?000|50,?000|response size/i.test(e.message)) { win = Math.floor(win / 2); continue; } throw e; }
+        if (++calls > 1_500) throw new Error(`demasiadas consultas (${calls}) con ventana ${win}`);
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      scanned.set(chain, { to: head, logs: out });
+      return { logs: out, desde: from, hasta: head, ventana: win };
+    } catch (e) { last = e; }
   }
+  throw new Error(String(last?.message ?? last).slice(0, 90));
 }
 
 const call = (rpc, to, data) => rpc("eth_call", [{ to, data }, "latest"]);
@@ -56,10 +75,10 @@ export async function auditApprovals(address, { chains = ["base", "optimism", "a
   await Promise.all(chains.map(async (chain) => {
     try {
       const rpc = rpcFor(chain);
-      const logs = await approvalLogs(rpc, me);
+      const { logs, ventana } = await approvalLogs(chain, me);
       const pairs = new Map();
       for (const l of logs) { const spender = "0x" + l.topics[2].slice(26).toLowerCase(); pairs.set(`${l.address.toLowerCase()}|${spender}`, { token: l.address.toLowerCase(), spender }); }
-      res.scanned[chain] = { logs: logs.length, pairs: pairs.size };
+      res.scanned[chain] = { logs: logs.length, pairs: pairs.size, days: LOOKBACK_DAYS[chain], ventana };
       for (const { token, spender } of pairs.values()) {
         const raw = await call(rpc, token, "0xdd62ed3e" + pad(me).slice(2) + pad(spender).slice(2)).catch(() => null);
         if (!raw || raw === "0x") continue;
@@ -79,7 +98,7 @@ export async function auditApprovals(address, { chains = ["base", "optimism", "a
 export function approvalsLine(r) {
   const fmt = (x) => `[${x.chain}] ${x.symbol} → ${x.spender}${x.unlimited ? " sin límite" : ""}${x.eoa ? " (cuenta sin código)" : ""}${x.imitates ? ` (IMITA a ${x.imitates})` : ""}`;
   const al = r.active.filter((x) => x.level === "ALERTA"), av = r.active.filter((x) => x.level === "aviso"), ok = r.active.filter((x) => x.level === "ok");
-  return `permisos (approve) ${r.address}: ${r.active.length} vigentes (${Object.entries(r.scanned).map(([c, s]) => `${c} ${s.pairs}`).join(", ") || "sin cadenas leídas"})` +
+  return `permisos (approve) ${r.address}: ${r.active.length} vigentes (${Object.entries(r.scanned).map(([c, s]) => `${c} ${s.pairs} pares en ${s.days} d`).join(", ") || "sin cadenas leídas"})` +
     (al.length ? ` · ALERTA ${al.length}: ${al.map(fmt).join(" | ")}` : " · ninguno a cuentas sin código ni a imitaciones") +
     (av.length ? ` · aviso, sin límite a contratos que el bot no usa ${av.length}: ${av.map(fmt).join(" | ")}` : "") +
     (ok.length ? ` · ok ${ok.length}: ${ok.slice(0, 12).map(fmt).join(" | ")}${ok.length > 12 ? " | …" : ""}` : "") +
