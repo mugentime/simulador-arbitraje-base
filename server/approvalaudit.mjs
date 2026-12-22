@@ -31,7 +31,8 @@ function rpcFor(chain) {
 }
 
 const BLOCKS_PER_DAY = { base: 43_200, optimism: 43_200, arbitrum: 345_600 };
-const LOOKBACK_DAYS = { base: 150, optimism: 150, arbitrum: 30 };
+const LOOKBACK_DAYS = { base: 150, optimism: 150, arbitrum: 14 }; // Arbitrum se usa desde el 11 dic (ruta CCTP → Bridge2)
+const HEAD_MARGIN = { base: 30, optimism: 30, arbitrum: 2_400 }; // Arbitrum: los nodos públicos van algunos minutos atrás
 const scanned = new Map(); // cadena → { to, logs }: lo ya leído en este proceso (las corridas siguientes solo leen lo nuevo)
 const raw = async (url, method, params) => {
   const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(30_000) });
@@ -42,10 +43,10 @@ const raw = async (url, method, params) => {
 async function approvalLogs(chain, me) {
   const topics = [APPROVAL, pad(me)];
   const prev = scanned.get(chain);
-  let last;
-  for (const url of (CHAINS[chain]?.rpcs ?? []).slice(0, 3)) {
+  const errs = [];
+  for (const url of CHAINS[chain]?.rpcs ?? []) {
     try {
-      const head = Number(await raw(url, "eth_blockNumber", [])) - 30;
+      const head = Number(await raw(url, "eth_blockNumber", [])) - HEAD_MARGIN[chain];
       const from = prev ? prev.to + 1 : Math.max(0, head - LOOKBACK_DAYS[chain] * BLOCKS_PER_DAY[chain]);
       const out = prev ? [...prev.logs] : [];
       let win = 500_000, lo = from, calls = 0;
@@ -58,9 +59,9 @@ async function approvalLogs(chain, me) {
       }
       scanned.set(chain, { to: head, logs: out });
       return { logs: out, desde: from, hasta: head, ventana: win };
-    } catch (e) { last = e; }
+    } catch (e) { errs.push(`${new URL(url).host}: ${String(e.message).slice(0, 50)}`); }
   }
-  throw new Error(String(last?.message ?? last).slice(0, 90));
+  throw new Error(errs.join(" / "));
 }
 
 const call = (rpc, to, data) => rpc("eth_call", [{ to, data }, "latest"]);
@@ -88,7 +89,7 @@ export async function auditApprovals(address, { chains = ["base", "optimism", "a
         const level = eoa || fake ? "ALERTA" : amt >= UNLIMITED && !known.has(spender) ? "aviso" : "ok";
         res.active.push({ chain, token, symbol: await symbolOf(rpc, token), spender, unlimited: amt >= UNLIMITED, amount: amt.toString(), eoa, imitates: fake, known: known.has(spender), level });
       }
-    } catch (e) { res.errors.push(`${chain}: ${String(e.message).slice(0, 90)}`); }
+    } catch (e) { res.errors.push(`${chain}: ${String(e.message).slice(0, 400)}`); }
   }));
   const rank = { ALERTA: 0, aviso: 1, ok: 2 };
   res.active.sort((a, b) => rank[a.level] - rank[b.level] || a.chain.localeCompare(b.chain));
