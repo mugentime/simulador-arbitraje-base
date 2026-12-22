@@ -27,7 +27,8 @@ import { beefyDashboard, beefyDashLine, carryDash } from "./beefydash.mjs";
 import { dcaCostReport } from "./dcacost.mjs";
 import { RULES } from "./highapy.mjs";
 import { auditWallet, auditLine } from "./walletaudit.mjs";
-import { whitelist } from "./withdrawguard.mjs";
+import { whitelist, suspiciousConfig } from "./withdrawguard.mjs";
+import { auditApprovals, approvalsLine } from "./approvalaudit.mjs";
 import { Strategy, parseDcaExtra } from "./strategy.mjs";
 import { seedLedger, accrueFree, addDeposits, carryForward } from "./resultledger.mjs";
 import { runGuard, guardIdle } from "./guard.mjs";
@@ -774,6 +775,23 @@ setTimeout(logDcaCost, 4 * 60_000);
 setInterval(logDcaCost, 60 * 60_000);
 setTimeout(logBeefyWallets, 2 * 60_000);
 setInterval(logBeefyWallets, Number(process.env.BEEFY_WALLET_EVERY_MIN ?? 60) * 60_000);
+// seguridad (Jose 2026-12-22): al arrancar, revisa que la lista blanca no tenga direcciones que imiten a las del código, y una
+// vez al día lista los permisos (approve) vigentes de la wallet (server/approvalaudit.mjs; solo lee, no revoca)
+let lastApprovals = null;
+async function logApprovals() {
+  if (CHAIN_CFG.key !== "base") return;
+  const list = (process.env.BEEFY_WALLETS || executor?.p1?.wallet || "").split(",").map((x) => x.trim()).filter(Boolean);
+  for (const a of list) {
+    try { lastApprovals = await auditApprovals(a); console.log(`${new Date().toISOString()} ${approvalsLine(lastApprovals)}`); }
+    catch (e) { console.log(`${new Date().toISOString()} permisos (approve) ${a}: error ${String(e.message).slice(0, 120)}`); }
+  }
+}
+if (CHAIN_CFG.key === "base") {
+  const bad = suspiciousConfig();
+  console.log(`${new Date().toISOString()} guardia anti-imitación: activa · ${bad.length ? `ALERTA ${bad.length} dirección(es) de la configuración imitan a una del código (fuera de la lista blanca)` : "la lista blanca y la configuración no imitan a ninguna dirección del código"}`);
+  setTimeout(logApprovals, 4 * 60_000);
+  setInterval(logApprovals, 24 * 60 * 60_000);
+}
 if (!DCA_ONLY) setInterval(logCashIn, 6 * 3600_000);
 // resumen periódico en los logs de Railway (no en modo solo DCA: no hay arbitraje que resumir)
 setInterval(async () => {
