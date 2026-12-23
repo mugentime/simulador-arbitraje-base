@@ -19,6 +19,18 @@
 // Carteras: derivadas de PRIVATE_KEY (la del worker) con las etiquetas "todas-long" y "todas-short": nadie guarda otra llave.
 // El dinero entra a la cartera L (envío de bb7 o depósito del día de la carrera, NLP_ADD_TO=todas) y el emparejamiento lo reparte.
 // Estado en DATA_DIR (volumen). TODAS_LIVE=1 envía órdenes; si no, solo dice lo que haría. TODAS_STOP=1 cierra todo y no abre.
+//
+// TODAS_MODE=compresion (Jose 23 dic: "Inicia el ensayo"; doc 133): mismas carteras, trailing, plazo y emparejado, pero sin tanda diaria:
+//   · universo (diario a las ENTRY_HOUR_UTC): perps con apalancamiento ≥ LEV_MIN (3x), volumen diario mediano de 7 días ≥ VOL_MIN
+//     ($1.5 M, de velas de 15 min), OI ≥ OI_MIN ($1 M) y σ diaria (retornos de 1 h, 7 días) ≥ SIGMA_DIA_MIN (3 %);
+//   · al cierre de cada hora, entra long + short en una moneda del universo cuando el ancho de sus bandas de Bollinger (20 velas
+//     de 1 h) está en su percentil ≤ BB_PCT (20 %) de las últimas 168 h; una operación por moneda, máximo MAX_OPS;
+//   · pierna = LEG_PCT (6.9 %) del valor total, nunca menos de MIN_LEG_USD; 96 h desde la entrada; no se reabre;
+//   · tope duro: no abre si una cartera quedaría con nocional > USO_MAX_X (4) veces su valor, ni si su margen es < MARGEN_ABRIR_X (2)
+//     veces el mantenimiento; con margen < MARGEN_BAJAR_X (1.5) cierra la pierna que más pierde de esa cartera ("TODAS MARGEN BAJO").
+//   Es la regla de paper-tijera-compresion (services/tijera_paper.py, rama claude/tijera-paper), con el mismo cálculo de indicadores.
+// ENSAYO (TODAS_LIVE=0 con ENSAYO_CAPITAL_USD > 0): no manda órdenes ni transferencias; llena al precio medio con FEE_SIDE de comisión
+//   sobre un capital virtual, para comparar señal por señal con el paper. Sin PRIVATE_KEY usa carteras al azar (nunca tienen dinero).
 // Logs: "TODAS ARRANQUE", "TODAS TANDA", "TODAS ENTRADA", "TODAS CIERRE <moneda> <L|S> <motivo> {json}", "TODAS OPERACION",
 // "TODAS TRANSFER", "TODAS DEPOSITO", "TODAS RESUMEN {json}" (cada hora), "TODAS ERROR", "TODAS DESCUADRE".
 import fs from "node:fs";
@@ -32,7 +44,7 @@ export const CFG = {
   live: E("TODAS_LIVE", "0") === "1",
   stop: E("TODAS_STOP", "0") === "1",
   lev: Number(E("LEV", "5")),
-  levMin: Number(E("LEV_MIN", "5")),
+  levMin: Number(E("LEV_MIN", E("TODAS_MODE", "tanda") === "compresion" ? "3" : "5")),
   trail: Number(E("TRAIL", "0.03")),
   holdH: Number(E("HOLD_H", "96")),
   entryHour: Number(E("ENTRY_HOUR_UTC", "14")),
@@ -47,7 +59,22 @@ export const CFG = {
   minEq: Number(E("MIN_EQUITY_USD", "40")),
   eqThr: Number(E("EQUALIZE_MIN_USD", "1")),
   data: E("DATA_DIR", "/data/todas"),
+  mode: E("TODAS_MODE", "tanda"), // "tanda" (regla de Tijera) o "compresion"
+  label: E("WALLET_LABEL", "todas"), // etiquetas de las carteras: <label>-long / <label>-short
+  legPct: Number(E("LEG_PCT", "0.069")),
+  bbPct: Number(E("BB_PCT", "0.20")),
+  sigMin: Number(E("SIGMA_DIA_MIN", "0.03")),
+  volMin: Number(E("VOL_MIN", "1500000")),
+  oiMin: Number(E("OI_MIN", "1000000")),
+  maxOps: Number(E("MAX_OPS", "100")),
+  useCap: Number(E("USO_MAX_X", "4")),
+  openFloor: Number(E("MARGEN_ABRIR_X", "2")),
+  cutFloor: Number(E("MARGEN_BAJAR_X", "1.5")),
+  ensayoCap: Number(E("ENSAYO_CAPITAL_USD", "0")),
+  fee: Number(E("FEE_SIDE", "0.0005")),
 };
+const COMP = () => CFG.mode === "compresion";
+const ENSAYO = () => !CFG.live && CFG.ensayoCap > 0;
 const H = 3600_000, M15 = 15 * 60_000;
 const log = (m) => console.log(`${new Date().toISOString().replace("T", " ").slice(0, 19)} ${m}`);
 const J = (o) => JSON.stringify(o);
@@ -137,11 +164,48 @@ export function nextTanda(t, hour = CFG.entryHour) { const d = new Date(t); cons
 /** Lotes abiertos de una moneda en una cartera: tamaño total con signo. */
 export const lotSum = (lots, coin, w) => lots.filter((l) => l.open && l.coin === coin && l.w === w).reduce((a, l) => a + l.side * l.sz, 0);
 
+// ---------------------------------------------------------------- compresión (funciones puras; test-local/test_todaslive_comp.mjs)
+const pstdev = (w) => { const m = w.reduce((a, b) => a + b, 0) / w.length; return Math.sqrt(w.reduce((a, b) => a + (b - m) ** 2, 0) / w.length); };
+/** Velas de 15 min [{t, c, v}] → horas [{t (inicio), c (cierre de la última vela), vusd (Σ v·c)}], solo velas cerradas antes de `upTo`. */
+export function hourlyOf(bars, upTo) {
+  const m = new Map();
+  for (const b of bars) { if (b.t + M15 > upTo) continue; const h = Math.floor(b.t / H) * H, p = m.get(h); m.set(h, { t: h, c: b.c, vusd: (p?.vusd ?? 0) + b.v * b.c }); }
+  return [...m.values()].sort((a, b) => a.t - b.t);
+}
+/** Indicadores al cierre de la hora `hclose` (igual que build_ind del paper): bbp (percentil del ancho de Bollinger 20 en 168 h),
+ * sig (σ diaria de retornos log de 1 h, 7 días) y volDia (mediana de 7 sumas de 24 h). null si falta historia. */
+export function indAt(hours, hclose) {
+  const i = hours.findIndex((h) => h.t === hclose - H); if (i < 0) return null;
+  const c = hours.map((h) => h.c), out = { c: c[i] };
+  const bbw = (j) => { if (j < 19) return null; const w = c.slice(j - 19, j + 1), m = w.reduce((a, b) => a + b, 0) / 20; return m > 0 ? (4 * pstdev(w)) / m : null; };
+  if (i >= 187) { const win = []; for (let j = i - 167; j <= i; j++) win.push(bbw(j)); if (win.every((x) => x != null)) out.bbp = win.filter((x) => x < win[167]).length / 168; }
+  if (i >= 168) {
+    const rr = []; for (let j = i - 167; j <= i; j++) if (c[j - 1] > 0) rr.push(Math.log(c[j] / c[j - 1]));
+    out.sig = rr.length > 10 ? pstdev(rr) * Math.sqrt(24) : 0;
+    const days = []; for (let k = 0; k < 7; k++) { let s = 0; for (let j = i - 23 - 24 * k; j <= i - 24 * k; j++) s += hours[j].vusd; days.push(s); }
+    days.sort((a, b) => a - b); out.volDia = days[3];
+  }
+  return out;
+}
+/** Universo de compresión: [{coin, lev, oi, ind}] → monedas que pasan los pisos, de mayor a menor σ. */
+export function compUniverse(rows, { levMin = CFG.levMin, volMin = CFG.volMin, oiMin = CFG.oiMin, sigMin = CFG.sigMin } = {}) {
+  return rows.filter((r) => r.ind && r.ind.sig != null && r.lev >= levMin && r.ind.volDia >= volMin && r.oi >= oiMin && r.ind.sig >= sigMin)
+    .sort((a, b) => b.ind.sig - a.ind.sig).map((r) => r.coin);
+}
+/** Pierna de compresión: LEG_PCT del valor total; 0 si queda bajo el mínimo por orden. */
+export function compLeg(eqTotal, { legPct = CFG.legPct, minLeg = CFG.minLeg } = {}) { const u = eqTotal * legPct; return u >= minLeg ? u : 0; }
+/** ¿Cabe una pierna más de `add` en una cartera con nocional `ntl` y valor `eq` sin pasar de `cap` veces? */
+export const fitsCap = (ntl, add, eq, cap = CFG.useCap) => eq > 0 && ntl + add <= cap * eq + 1e-9;
+/** Última hora de universo (cierre de la hora ENTRY_HOUR_UTC) en o antes de `hclose`. */
+export function lastUniHour(hclose, hour = CFG.entryHour) { const d = new Date(hclose); let x = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hour); return x <= hclose ? x : x - 24 * H; }
+
 // ---------------------------------------------------------------- bot
 export class Todas {
   constructor() {
     const pk = process.env.PRIVATE_KEY;
-    this.wal = { L: new ethers.Wallet(deriveKey(pk, "todas-long")), S: new ethers.Wallet(deriveKey(pk, "todas-short")) };
+    if (!pk && CFG.live) throw new Error("falta PRIVATE_KEY");
+    // en ensayo sin llave: carteras al azar (no tienen dinero ni lo tendrán; solo para que el bot lea algo)
+    this.wal = pk ? { L: new ethers.Wallet(deriveKey(pk, `${CFG.label}-long`)), S: new ethers.Wallet(deriveKey(pk, `${CFG.label}-short`)) } : { L: ethers.Wallet.createRandom(), S: ethers.Wallet.createRandom() };
     this.addr = { L: this.wal.L.address, S: this.wal.S.address };
     this.t = new HttpTransport({ timeout: 20_000 });
     this.info = new InfoClient({ transport: this.t });
@@ -150,6 +214,8 @@ export class Todas {
     fs.mkdirSync(CFG.data, { recursive: true });
     this.file = `${CFG.data}/estado.json`;
     this.s = fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, "utf8")) : { lots: [], tandas: [], ops: {}, cierres: [], transfers: 0, nextId: 1, startMs: null, ledger: { L: [], S: [] }, lastSummary: 0, lastEq: 0, maxOpen: 0, minRatio: null, liq: 0, omitidas: 0 };
+    this.s.comp ??= { lastHour: 0, uniHour: 0, universo: [], entradas: 0, senales: 0, sinCupo: 0, simFees: 0, maxUse: { L: 0, S: 0 } };
+    this.bars = new Map(); // compresión: moneda → velas de 15 min [{t, c, v}]
   }
   save() { fs.writeFileSync(`${this.file}.tmp`, J(this.s)); fs.renameSync(`${this.file}.tmp`, this.file); }
   async loadMeta() {
@@ -225,7 +291,7 @@ export class Todas {
     return this.orderRetry(w, coin, side > 0, sz, px, 1, false, "entrada");
   }
   /** Abre una operación (long en L, short en S). Si una pierna no entra, cierra la otra (nunca queda una sola sin querer). */
-  async openOp(coin, tanda, usd, mids, why) {
+  async openOp(coin, tanda, usd, mids, why, deadline = null) {
     const m = this.meta.get(coin), px = Number(mids[coin]);
     if (!m || m.delisted || !(px > 0)) { this.s.omitidas++; log(`TODAS OMITE ${coin}: sin precio o fuera de Hyperliquid`); return false; }
     if (sizeUp(usd, px, m.szDec) * px > usd * 2) { this.s.omitidas++; log(`TODAS OMITE ${coin}: el paso de tamaño deja la pierna en más del doble de $${usd.toFixed(2)}`); return false; }
@@ -243,14 +309,16 @@ export class Todas {
       const left = r6(a.sz - (c.sz || 0));
       if (left * a.px >= 0.01) {
         // no se pudo cerrar: queda como lote del bot (trailing y plazo lo manejan) y se avisa; nunca queda una pierna sin dueño
-        this.s.lots.push({ op, coin, w: "L", side: 1, sz: left, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true, suelto: true });
+        this.s.lots.push({ op, coin, w: "L", side: 1, sz: left, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true, suelto: true, ...(deadline ? { deadline } : {}) });
         this.s.ops[op] = { coin, tanda: tanda.id, usd, t, reopen_at: null };
         log(`TODAS SUELTO ${coin} L ${J({ op, sz: left, entrada: a.px, motivo: "no se pudo cerrar el largo tras fallar el corto; lo maneja el bot como lote" })}`);
       }
       return false;
     }
-    this.s.lots.push({ op, coin, w: "L", side: 1, sz: a.sz, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true });
-    this.s.lots.push({ op, coin, w: "S", side: -1, sz: b.sz, entry: b.px, peak: b.px, t, tanda: tanda.id, open: true });
+    const dl = deadline ? { deadline } : {};
+    this.s.lots.push({ op, coin, w: "L", side: 1, sz: a.sz, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true, ...dl });
+    this.s.lots.push({ op, coin, w: "S", side: -1, sz: b.sz, entry: b.px, peak: b.px, t, tanda: tanda.id, open: true, ...dl });
+    if (ENSAYO()) this.s.comp.simFees += 2 * a.sz * a.px * CFG.fee;
     this.s.ops[op] = { coin, tanda: tanda.id, usd, t, reopen_at: null };
     log(`TODAS ENTRADA ${coin} ${J({ op, why, tanda: tanda.id, long: { sz: a.sz, px: a.px }, short: { sz: b.sz, px: b.px }, nocional: r6(a.sz * a.px), simulado: !CFG.live })}`);
     return true;
@@ -264,6 +332,7 @@ export class Todas {
       if (!(f.sz > 0)) return false;
     }
     const sz = Math.min(f.sz, l.sz), pnl = (f.px - l.entry) * sz * l.side;
+    if (ENSAYO()) this.s.comp.simFees += sz * f.px * CFG.fee;
     l.sz = r6(l.sz - sz);
     const done = l.sz * f.px < 0.01 || l.sz <= 0;
     if (done) { l.open = false; l.salida = f.px; l.salida_t = Date.now(); l.motivo = motivo; }
@@ -355,13 +424,102 @@ export class Todas {
     }
     this.save();
   }
-  metido() { return [...this.s.ledger.L, ...this.s.ledger.S].reduce((a, m) => a + m.usd, 0) + Number(process.env.DEPOSITOS_EXTRA_USD ?? 0); }
+  /** Ensayo: carteras virtuales con el capital de ENSAYO_CAPITAL_USD (mitad y mitad, como el paper al emparejar). */
+  virtual(mids) {
+    const real = this.s.cierres.reduce((a, c) => a + c.pnl_bruto_usd, 0) - this.s.comp.simFees;
+    const open = this.s.lots.filter((l) => l.open);
+    const up = (w) => open.filter((l) => l.w === w).reduce((a, l) => a + (Number(mids[l.coin] ?? l.entry) - l.entry) * l.sz * l.side, 0);
+    const ntl = (w) => open.filter((l) => l.w === w).reduce((a, l) => a + l.sz * Number(mids[l.coin] ?? l.entry), 0);
+    const tot = CFG.ensayoCap + real + up("L") + up("S");
+    const mk = (w) => { const lots = open.filter((l) => l.w === w), pos = new Map();
+      for (const l of lots) { const p = pos.get(l.coin) ?? { szi: 0, entry: l.entry, upnl: 0 }; p.szi += l.side * l.sz; p.upnl += (Number(mids[l.coin] ?? l.entry) - l.entry) * l.sz * l.side; pos.set(l.coin, p); }
+      return { pos, mode: "ensayo", eq: tot / 2, used: ntl(w) / CFG.lev, maint: 0, free: Math.max(0, tot / 2 - ntl(w) / CFG.lev), unified: false, virtual: true }; };
+    return [mk("L"), mk("S")];
+  }
+  /** Compresión: velas de 15 min de una moneda al día (las primeras, 9 días; después solo las nuevas). */
+  async updBars(coin, now) {
+    const cur = this.bars.get(coin) ?? [];
+    const from = cur.length ? cur.at(-1).t : now - 9 * 24 * H;
+    const d = await this.info.candleSnapshot({ coin, interval: "15m", startTime: from, endTime: now });
+    const nb = d.map((x) => ({ t: Number(x.t), c: Number(x.c), v: Number(x.v) }));
+    while (cur.length && nb.length && cur.at(-1).t >= nb[0].t) cur.pop();
+    const all = [...cur, ...nb]; if (all.length > 1000) all.splice(0, all.length - 1000);
+    this.bars.set(coin, all);
+    await new Promise((r) => setTimeout(r, Number(process.env.VOL_PAUSE_MS ?? 600)));
+  }
+  /** Compresión: universo con los indicadores al cierre de la última hora de universo (como el paper). */
+  async compUniverse(hclose, now) {
+    const [m, ctx] = await this.info.metaAndAssetCtxs();
+    const rows0 = m.universe.map((u, i) => ({ coin: u.name, lev: u.maxLeverage, delisted: !!u.isDelisted, px: Number(ctx[i]?.markPx ?? 0), oi: Number(ctx[i]?.openInterest ?? 0) * Number(ctx[i]?.markPx ?? 0), dayVol: Number(ctx[i]?.dayNtlVlm ?? 0) }))
+      .filter((r) => !r.delisted && r.lev >= CFG.levMin && r.dayVol >= CFG.volMin * 0.3); // candidatos, igual que el paper
+    const uh = lastUniHour(hclose);
+    for (const r of rows0) {
+      try { await this.updBars(r.coin, now); r.ind = indAt(hourlyOf(this.bars.get(r.coin), uh), uh); } catch (e) { r.ind = null; log(`TODAS ERROR velas ${r.coin}: ${e.message}`); }
+    }
+    this.cand = rows0.map((r) => r.coin);
+    const uni = compUniverse(rows0);
+    this.s.comp.universo = uni; this.s.comp.uniHour = uh;
+    log(`TODAS UNIVERSO ${J({ hora: new Date(uh).toISOString(), n: uni.length, monedas: uni, candidatos: rows0.length })}`);
+  }
+  /** Compresión: al cierre de cada hora (20 s después), revisa el universo y abre donde el ancho de Bollinger está comprimido. */
+  async compStep(now, st, mids) {
+    const hclose = Math.floor(now / H) * H;
+    if (now < hclose + 20_000 || this.s.comp.lastHour >= hclose) return;
+    const funded = ENSAYO() || st.L.eq + st.S.eq >= CFG.minEq;
+    if (!funded) return;
+    if (!this.cand || lastUniHour(hclose) > this.s.comp.uniHour) await this.compUniverse(hclose, now);
+    this.s.comp.lastHour = hclose;
+    const open = () => this.s.lots.filter((l) => l.open);
+    const ntl = (w) => open().filter((l) => l.w === w).reduce((a, l) => a + l.sz * Number(mids[l.coin] ?? l.entry), 0);
+    const ratio = (a) => (a.maint > 0 ? a.eq / a.maint : Infinity);
+    const sig = [];
+    for (const coin of this.s.comp.universo) {
+      try { await this.updBars(coin, now); } catch (e) { log(`TODAS ERROR velas ${coin}: ${e.message}`); continue; }
+      const ind = indAt(hourlyOf(this.bars.get(coin), hclose), hclose);
+      if (ind?.bbp != null && ind.bbp <= CFG.bbPct) sig.push({ coin, bbp: ind.bbp, c: ind.c });
+    }
+    mids = (await this.info.allMids().catch(() => null)) ?? mids;
+    if (ENSAYO()) [st.L, st.S] = this.virtual(mids);
+    for (const s of sig) {
+      const busy = open().some((l) => l.coin === s.coin), nops = new Set(open().map((l) => l.op)).size;
+      if (busy) continue; // una operación por moneda: no cuenta como señal
+      this.s.comp.senales++;
+      const leg = compLeg(st.L.eq + st.S.eq);
+      let why = null;
+      if (nops >= CFG.maxOps) why = `máximo de ${CFG.maxOps} operaciones`;
+      else if (!leg) why = `pierna bajo $${CFG.minLeg}`;
+      else if (!fitsCap(ntl("L"), leg, st.L.eq) || !fitsCap(ntl("S"), leg, st.S.eq)) why = `pasaría de ${CFG.useCap}x (L ${(ntl("L") / st.L.eq).toFixed(2)}x, S ${(ntl("S") / st.S.eq).toFixed(2)}x)`;
+      else if (Math.min(ratio(st.L), ratio(st.S)) < CFG.openFloor) why = `margen bajo (${Math.min(ratio(st.L), ratio(st.S)).toFixed(2)} × mantenimiento)`;
+      else if (CFG.live) { const lev = Math.min(CFG.lev, this.meta.get(s.coin)?.maxLev ?? CFG.lev), need = (leg / lev) * 1.05; if (st.L.free < need || st.S.free < need) why = "sin margen libre"; }
+      log(`TODAS SENAL ${s.coin} ${J({ hora: new Date(hclose).toISOString(), bbp: r6(s.bbp), cierre: s.c, pierna_usd: r6(leg), entra: !why, motivo: why })}`);
+      if (why) { this.s.comp.sinCupo++; this.s.omitidas++; continue; }
+      const tanda = { id: new Date(hclose).toISOString().slice(0, 13) };
+      if (await this.openOp(s.coin, tanda, leg, mids, "compresión", Date.now() + CFG.holdH * H)) {
+        this.s.comp.entradas++;
+        if (ENSAYO()) [st.L, st.S] = this.virtual(mids); else { const lev = Math.min(CFG.lev, this.meta.get(s.coin)?.maxLev ?? CFG.lev); st.L.free -= leg / lev; st.S.free -= leg / lev; }
+      }
+    }
+    for (const w of ["L", "S"]) if (st[w].eq > 0) this.s.comp.maxUse[w] = Math.max(this.s.comp.maxUse[w], ntl(w) / st[w].eq);
+    this.save();
+  }
+  /** Compresión live: si una cartera queda con margen < MARGEN_BAJAR_X veces el mantenimiento, cierra su pierna que más pierde. */
+  async marginCut(st, mids) {
+    for (const w of ["L", "S"]) {
+      const a = st[w]; if (!(a.maint > 0) || a.eq / a.maint >= CFG.cutFloor) continue;
+      const lots = this.s.lots.filter((l) => l.open && l.w === w).map((l) => ({ l, u: (Number(mids[l.coin] ?? l.entry) - l.entry) * l.sz * l.side })).sort((x, y) => x.u - y.u);
+      if (!lots.length) continue;
+      log(`TODAS MARGEN BAJO ${w} ${J({ margen_vs_mant: r6(a.eq / a.maint), cierro: lots[0].l.coin, pnl_usd: r6(lots[0].u) })}`);
+      await this.closeLot(lots[0].l, "margen bajo", mids);
+    }
+  }
+  metido() { if (ENSAYO()) return CFG.ensayoCap; return [...this.s.ledger.L, ...this.s.ledger.S].reduce((a, m) => a + m.usd, 0) + Number(process.env.DEPOSITOS_EXTRA_USD ?? 0); }
 
   async tick() {
     if (this.busy) return; this.busy = true;
     try {
       if (!this.meta) await this.loadMeta();
-      const [L, S, mids] = await Promise.all([this.readW("L"), this.readW("S"), this.info.allMids()]);
+      let [L, S, mids] = await Promise.all([this.readW("L"), this.readW("S"), this.info.allMids()]);
+      if (ENSAYO()) { [L, S] = this.virtual(mids); this.s.startMs ??= Date.now(); }
       const st = { L, S }, now = Date.now();
       await this.sweepSpot("L", L).catch((e) => log(`TODAS ERROR spot→perp L: ${e.message}`));
       await this.sweepSpot("S", S).catch((e) => log(`TODAS ERROR spot→perp S: ${e.message}`));
@@ -378,7 +536,8 @@ export class Todas {
         for (const l of this.s.lots.filter((x) => x.open)) {
           const px = Number(mids[l.coin]); if (!(px > 0)) continue;
           const tz = this.s.tandas.find((t) => t.id === l.tanda);
-          if (tz && now >= tz.deadline) { await this.closeLot(l, "plazo 96 h", mids); continue; }
+          const dl = l.deadline ?? tz?.deadline;
+          if (dl && now >= dl) { await this.closeLot(l, `plazo ${CFG.holdH} h`, mids); continue; }
           const ts = trailStep(l, px); l.peak = ts.peak;
           if (ts.hit) await this.closeLot(l, `trailing ${(CFG.trail * 100).toFixed(1)} %`, mids);
         }
@@ -399,15 +558,20 @@ export class Todas {
             await this.openOp(o.coin, tz, o.usd, mids, "reabre");
           } else if (!o.reopen_at) delete this.s.ops[op];
         }
-        // 4) tanda nueva
+        // 4) tanda nueva (o, en compresión, revisión al cierre de cada hora)
+        if (COMP()) { await this.compStep(now, st, mids); }
+        else {
         const funded = L.eq + S.eq >= CFG.minEq;
         const last = this.s.tandas.at(-1);
         const dueDaily = last ? now >= nextTanda(last.t) : false;
         const dueFirst = !last && CFG.startNow && funded && Math.abs(L.eq - S.eq) < 0.02 * (L.eq + S.eq) + 1; // primero se reparte el dinero
         if (funded && (dueDaily || dueFirst)) await this.newTanda(now, st, mids, dueFirst ? "arranque (la cartera ya tiene dinero)" : "diaria");
+        }
+        if (COMP() && CFG.live) await this.marginCut(st, mids).catch((e) => log(`TODAS ERROR margen: ${e.message}`));
       }
       // 5) emparejar carteras (al cerrar una operación, cada hora o si una cartera queda corta de margen)
-      const [L2, S2] = await Promise.all([this.readW("L"), this.readW("S")]);
+      let [L2, S2] = await Promise.all([this.readW("L"), this.readW("S")]);
+      if (ENSAYO()) [L2, S2] = this.virtual(mids);
       const ratio = (a) => (a.maint > 0 ? a.eq / a.maint : Infinity);
       const urgent = Math.min(ratio(L2), ratio(S2)) < 2.5;
       if (opClosed || urgent || now - (this.s.eqAt ?? 0) > H || !this.s.tandas.length) {
@@ -444,6 +608,12 @@ export class Todas {
       pnl_bruto_cerrado_usd: r6(closed.reduce((a, c) => a + c.pnl_bruto_usd, 0)), transferencias: this.s.transfers, omitidas: this.s.omitidas, fuera_del_bot: this.s.liq, huerfanas_cerradas: this.s.huerfanas ?? 0, huerfanas_abiertas: (this.orphans ?? []).length,
       margen_vs_mant: { L: rL, S: rS }, margen_min_vs_mant: this.s.minRatio, libre_usd: { L: r6(st.L.free), S: r6(st.S.free) }, modo: { L: st.L.mode, S: st.S.mode },
     };
+    if (COMP()) {
+      const c = this.s.comp;
+      s.estrategia = `${CFG.live ? "LIVE" : ENSAYO() ? "ENSAYO (sin órdenes)" : "SIMULADO"} Tijera compresión: long + short cuando el ancho de Bollinger (20 h) está en su percentil ≤ ${CFG.bbPct * 100} % de 168 h; universo ≥ ${CFG.levMin}x, vol ≥ $${CFG.volMin / 1e6} M, OI ≥ $${CFG.oiMin / 1e6} M, σ diaria ≥ ${CFG.sigMin * 100} %; pierna ${CFG.legPct * 100} % (mín. $${CFG.minLeg}); trailing ${CFG.trail * 100} %; ${CFG.holdH} h; tope ${CFG.useCap}x`;
+      Object.assign(s, { ensayo: ENSAYO(), capital_ensayo_usd: ENSAYO() ? CFG.ensayoCap : null, comisiones_simuladas_usd: ENSAYO() ? r6(c.simFees) : null, universo_n: c.universo.length, universo: c.universo, universo_hora: c.uniHour ? new Date(c.uniHour).toISOString() : null, ultima_revision: c.lastHour ? new Date(c.lastHour).toISOString() : null, senales: c.senales, entradas: c.entradas, senales_sin_cupo: c.sinCupo, uso_cartera_x: { L: st.L.eq > 0 ? r6(open.filter((l) => l.w === "L").reduce((a, l) => a + l.sz * Number(mids[l.coin] ?? l.entry), 0) / st.L.eq) : null, S: st.S.eq > 0 ? r6(open.filter((l) => l.w === "S").reduce((a, l) => a + l.sz * Number(mids[l.coin] ?? l.entry), 0) / st.S.eq) : null }, uso_max_x: { L: r6(c.maxUse.L), S: r6(c.maxUse.S) } });
+      delete s.tandas; delete s.ultima_tanda; delete s.proxima_tanda;
+    }
     if (now - (this.s.lastSummary ?? 0) > H) { this.s.lastSummary = now; const { depositos: _d, ...short } = s; log(`TODAS RESUMEN ${J(short)}`); }
     return { ...s, lotes: open, cierres: closed.slice(-500) };
   }
