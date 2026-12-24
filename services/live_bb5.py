@@ -479,7 +479,11 @@ threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.environ.get("PORT"
 
 
 # ---------- envío único a otra cuenta (Jose 2026-12-14: "mover los 250 dólares del préstamo" a la cartera de entrar en todas) ----------
-ENVIAR_USD = float(os.environ.get("ENVIAR_USD", "0") or 0)
+# Jose 2026-12-24 ("pasa el capital de bb5 y cierralo"): ENVIAR_USD=todo con CLOSE_ALL=1 manda TODO el saldo una sola vez,
+# cuando ya no quedan lotes, posiciones ni margen usado (sin exigir el margen libre extra de $20).
+_ENV_RAW = (os.environ.get("ENVIAR_USD", "0") or "0").strip().lower()
+ENVIAR_TODO = _ENV_RAW == "todo"
+ENVIAR_USD = 0.0 if ENVIAR_TODO else float(_ENV_RAW)
 ENVIAR_A = (os.environ.get("ENVIAR_A", "") or "").strip()
 ENVIAR_ID = (os.environ.get("ENVIAR_ID", "") or "").strip()
 USDC_TOKEN = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054"
@@ -489,7 +493,7 @@ _env_aviso = [0]
 def enviar_unico(acc):
     """Manda ENVIAR_USD a ENVIAR_A una sola vez por ENVIAR_ID. Espera a tener margen libre ≥ monto + $20. Nunca dos veces:
     marca el intento antes de enviar y, si un intento quedó sin respuesta, lo da por hecho solo si el ledger trae el envío."""
-    if not (ENVIAR_USD > 0 and ENVIAR_A and ENVIAR_ID):
+    if not ((ENVIAR_USD > 0 or ENVIAR_TODO) and ENVIAR_A and ENVIAR_ID):
         return
     E = st.setdefault("envios", {})
     r = E.get(ENVIAR_ID, {})
@@ -502,15 +506,30 @@ def enviar_unico(acc):
         return
     if r.get("intento"):
         refresh_ledger(force=True)
-        hit = [m for m in st.get("ledger", {}).get("movs", []) if (m.get("para") or "") == ENVIAR_A.lower() and m["t"] >= r["intento"] - 60_000 and abs(-m["usd"] - ENVIAR_USD) < 0.05]
+        hit = [m for m in st.get("ledger", {}).get("movs", []) if (m.get("para") or "") == ENVIAR_A.lower() and m["t"] >= r["intento"] - 60_000 and abs(-m["usd"] - r.get("monto", ENVIAR_USD)) < 0.05]
         if hit:
             E[ENVIAR_ID] = {**r, "hecho": hit[0]["t"], "hash": hit[0]["hash"]}
             save()
-            log(f"ENVIO HECHO ${ENVIAR_USD:.2f} a {ENVIAR_A} ({ENVIAR_ID}; confirmado en el ledger)")
+            log(f"ENVIO HECHO ${r.get('monto', ENVIAR_USD):.2f} a {ENVIAR_A} ({ENVIAR_ID}; confirmado en el ledger)")
             return
         if time.time() * 1000 - r["intento"] < 600_000:
             return  # el ledger puede tardar: espera 10 min antes de reintentar
-    if acc["free"] < ENVIAR_USD + 20:
+    monto = ENVIAR_USD
+    if ENVIAR_TODO:
+        falta = None
+        if not CLOSE_ALL:
+            falta = "pon CLOSE_ALL=1 para cerrar todo primero"
+        elif st["lots"] or any(abs(v) > 0 for v in acc["pos"].values()) or acc["used"] > 0.005:
+            falta = f"quedan {len(st['lots'])} lotes o posiciones abiertas"
+        elif acc["equity"] < 2:
+            falta = f"saldo insuficiente (${acc['equity']:.2f})"
+        if falta:
+            if time.time() - _env_aviso[0] > 3600:
+                _env_aviso[0] = time.time()
+                log(f"ENVIO {ENVIAR_ID} esperando: {falta}")
+            return
+        monto = math.floor(acc["equity"] * 100) / 100
+    elif acc["free"] < ENVIAR_USD + 20:
         if time.time() - _env_aviso[0] > 3600:
             _env_aviso[0] = time.time()
             log(f"ENVIO {ENVIAR_ID} esperando margen libre: ${acc['free']:.2f} (hace falta ${ENVIAR_USD + 20:.2f})")
@@ -520,9 +539,9 @@ def enviar_unico(acc):
     except Exception:
         dmode = None
     uni = lambda m: m in ("unifiedAccount", "portfolioMargin")
-    E[ENVIAR_ID] = {"intento": int(time.time() * 1000), "monto": ENVIAR_USD, "a": ENVIAR_A}
+    E[ENVIAR_ID] = {"intento": int(time.time() * 1000), "monto": monto, "a": ENVIAR_A}
     save()
-    amt = round(ENVIAR_USD, 2)
+    amt = round(monto, 2)
     if uni(acc.get("mode")):
         resp = exchange().send_asset(ENVIAR_A, "spot", "spot" if uni(dmode) else "", USDC_TOKEN, amt)
         how = f"sendAsset spot→{'spot' if uni(dmode) else 'perp'}"
