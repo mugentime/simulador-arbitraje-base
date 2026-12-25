@@ -72,6 +72,10 @@ export const CFG = {
   cutFloor: Number(E("MARGEN_BAJAR_X", "1.5")),
   ensayoCap: Number(E("ENSAYO_CAPITAL_USD", "0")),
   fee: Number(E("FEE_SIDE", "0.0005")),
+  // Jose 25 dic ("Operar el dinero nuevo ya"; doc 136): la tanda nueva lleva el nocional total al objetivo (equity × LEV por cartera)
+  topup: E("TANDA_RECARGA", "1") === "1",
+  topupMax: Number(E("TANDA_RECARGA_MAX", "0.5")), // tope de una tanda: fracción de equity × LEV
+  expireWin: Number(E("TANDA_VENCE_ANTES_MIN", "5")) * 60_000, // lo que vence en estos minutos se cierra antes de abrir la tanda
 };
 const COMP = () => CFG.mode === "compresion";
 const ENSAYO = () => !CFG.live && CFG.ensayoCap > 0;
@@ -95,11 +99,32 @@ export function volOf(closes) {
   return Math.sqrt(r.reduce((a, b) => a + (b - m) ** 2, 0) / r.length);
 }
 /** Tamaño de la tanda: N monedas y nocional por pierna. eqSide = equity de una cartera (la mitad del total). */
-export function tandaPlan(eqSide, ncand, { lev = CFG.lev, minLeg = CFG.minLeg, maxCoins = CFG.maxCoins } = {}) {
-  const per = (eqSide * lev) / 4; // nocional de la tanda por cartera
+export function tandaPlan(eqSide, ncand, { lev = CFG.lev, minLeg = CFG.minLeg, maxCoins = CFG.maxCoins, per: perIn = null } = {}) {
+  const per = perIn ?? (eqSide * lev) / 4; // nocional de la tanda por cartera
   let n = Math.min(ncand, Math.floor(per / minLeg + 1e-9));
   if (maxCoins > 0) n = Math.min(n, maxCoins);
   return n > 0 ? { n, legUsd: per / n, per } : { n: 0, legUsd: 0, per };
+}
+/** Nocional por cartera de la tanda nueva. Sin recarga: 1/4 de equity × LEV (regla del paper). Con recarga: lo que falta para que
+ *  las tandas activas (othersPer = Σ monedas que entraron × pierna, nActive tandas) más la nueva sumen (nActive + 1)/4 de equity × LEV
+ *  (equity × LEV con 3 activas), entre 1/8 y TANDA_RECARGA_MAX de equity × LEV: el dinero nuevo se opera al día siguiente y no en 4 días
+ *  (doc 136). Al arrancar (sin tandas activas) es la misma 1/4 del paper. */
+export function tandaPer(eqSide, othersPer, nActive = 3, { lev = CFG.lev, topup = CFG.topup, maxFrac = CFG.topupMax } = {}) {
+  const full = eqSide * lev, base = full / 4;
+  if (!topup) return { per: base, base, full, target: base * (Math.min(3, nActive) + 1), recarga: false };
+  const target = base * (Math.min(3, nActive) + 1);
+  const per = Math.min(Math.max(target - othersPer, base / 2), full * maxFrac);
+  return { per, base, full, target, recarga: true };
+}
+/** Margen para la tanda: si una cartera no tiene el margen libre que pide la tanda, la otra le manda lo que le sobra. null si no hace falta. */
+export function marginPlan(a, b, need) {
+  for (const [w, me, ot, to] of [["L", a, b, "S"], ["S", b, a, "L"]]) {
+    if (me.free >= need) continue;
+    const spare = ot.free - need; // lo que la otra puede dar sin quedarse corta para su propia mitad de la tanda
+    const usd = Math.floor(Math.min(need - me.free + 1, spare) * 100) / 100;
+    if (usd >= 0.5) return { from: to, to: w, usd };
+  }
+  return null;
 }
 /** Las N monedas de la tanda: top TOP_PCT por volatilidad del universo, en orden de volatilidad. vols = [{coin, vol}]. */
 export function pickCoins(vols, n, topPct = CFG.topPct) {
@@ -384,8 +409,24 @@ export class Todas {
     }
   }
 
+  async readBoth(mids) {
+    if (ENSAYO()) return this.virtual(mids);
+    return Promise.all([this.readW("L"), this.readW("S")]);
+  }
   async newTanda(now, st, mids, why) {
+    // 1) primero lo que vence: las operaciones de la tanda de hace 96 h liberan su margen antes de abrir (Jose 25 dic: "Ordenar la tanda")
+    const soon = now + CFG.expireWin;
+    let cerradas = 0;
+    for (const l of this.s.lots.filter((x) => x.open)) {
+      const dl = l.deadline ?? this.s.tandas.find((t) => t.id === l.tanda)?.deadline;
+      if (dl && dl <= soon) { if (await this.closeLot(l, `plazo ${CFG.holdH} h`, mids)) cerradas++; }
+    }
+    if (cerradas) { [st.L, st.S] = await this.readBoth(mids); log(`TODAS TANDA ORDEN: cerré ${cerradas} piernas que vencían antes de abrir la tanda`); }
+    // 2) tamaño: con recarga, lo que falta para que las tandas activas sumen equity × LEV
     const eqSide = (st.L.eq + st.S.eq) / 2;
+    const activas = this.s.tandas.filter((t) => t.deadline > soon);
+    const othersPer = activas.reduce((acc, t) => acc + (t.entered ?? t.coins.length) * t.legUsd, 0);
+    const tp = tandaPer(eqSide, othersPer, activas.length);
     const uni = [...this.meta].filter(([, m]) => !m.delisted && m.maxLev >= CFG.levMin).map(([c]) => c);
     const vols = [];
     for (const coin of uni) {
@@ -394,17 +435,36 @@ export class Todas {
       await new Promise((r) => setTimeout(r, Number(process.env.VOL_PAUSE_MS ?? 1200))); // límite de peticiones de Hyperliquid
     }
     const ncand = Math.ceil(vols.filter((v) => v.vol != null).length * CFG.topPct);
-    const plan = tandaPlan(eqSide, ncand);
+    let plan = tandaPlan(eqSide, ncand, { per: tp.per });
+    // 3) margen: que las dos carteras tengan el libre que pide la tanda completa (la que sobra le pasa a la otra); si aun así no
+    //    alcanza, se achica la pierna para que entren todas las monedas (el paper siempre entra con las 27)
+    if (CFG.live && plan.n > 0) {
+      [st.L, st.S] = await this.readBoth(mids);
+      const need = (plan.per / CFG.lev) * 1.05 + 1;
+      const mp = marginPlan(st.L, st.S, need);
+      if (mp) {
+        try { await this.send(mp.from, mp.to, mp.usd, "margen para la tanda"); await new Promise((r) => setTimeout(r, 3000)); [st.L, st.S] = await this.readBoth(mids); }
+        catch (e) { log(`TODAS ERROR transfer: ${e.message}`); }
+      }
+      const free = Math.min(st.L.free, st.S.free);
+      if (free < need) {
+        const per2 = Math.max(0, ((free - 1) / 1.05) * CFG.lev);
+        const p2 = tandaPlan(eqSide, ncand, { per: per2 });
+        log(`TODAS TANDA AJUSTE ${J({ pedido_por_cartera: r6(plan.per), cabe_por_cartera: r6(per2), libre: { L: r6(st.L.free), S: r6(st.S.free) }, monedas: p2.n, usd_por_pierna: r6(p2.legUsd) })}`);
+        plan = p2;
+      }
+    }
     const { top, coins } = pickCoins(vols, plan.n);
-    const tanda = { id: new Date(now).toISOString().slice(0, 13), t: now, deadline: now + CFG.holdH * H, coins, legUsd: plan.legUsd, eqSide };
+    const tanda = { id: new Date(now).toISOString().slice(0, 13), t: now, deadline: now + CFG.holdH * H, coins, legUsd: plan.legUsd, eqSide, entered: 0 };
     this.s.tandas.push(tanda); if (this.s.tandas.length > 60) this.s.tandas.splice(0, this.s.tandas.length - 60);
     mids = (await this.info.allMids().catch(() => null)) ?? mids; // el escaneo tarda ≈ 2 min: precios nuevos antes de las órdenes
-    log(`TODAS TANDA ${J({ id: tanda.id, why, monedas: coins, n: plan.n, usd_por_pierna: r6(plan.legUsd), equity_por_cartera: r6(eqSide), universo: uni.length, top: top.length, vence: new Date(tanda.deadline).toISOString() })}`);
+    log(`TODAS TANDA ${J({ id: tanda.id, why, monedas: coins, n: plan.n, usd_por_pierna: r6(plan.legUsd), equity_por_cartera: r6(eqSide), universo: uni.length, top: top.length, vence: new Date(tanda.deadline).toISOString(), recarga: tp.recarga, nocional_tanda_por_cartera: r6(plan.n * plan.legUsd), otras_tandas_por_cartera: r6(othersPer), objetivo_por_cartera: r6(tp.target), cerradas_antes: cerradas })}`);
     for (const coin of coins) {
       const need = (plan.legUsd / CFG.lev) * 1.05;
       if (CFG.live && (st.L.free < need || st.S.free < need)) { this.s.omitidas++; log(`TODAS OMITE ${coin}: sin margen libre (L $${st.L.free.toFixed(2)}, S $${st.S.free.toFixed(2)})`); continue; }
-      if (await this.openOp(coin, tanda, plan.legUsd, mids, "tanda")) { st.L.free -= plan.legUsd / CFG.lev; st.S.free -= plan.legUsd / CFG.lev; }
+      if (await this.openOp(coin, tanda, plan.legUsd, mids, "tanda")) { tanda.entered++; st.L.free -= plan.legUsd / CFG.lev; st.S.free -= plan.legUsd / CFG.lev; }
     }
+    if (tanda.entered < coins.length) log(`TODAS TANDA INCOMPLETA ${J({ id: tanda.id, entraron: tanda.entered, de: coins.length })}`);
     this.save();
   }
 
