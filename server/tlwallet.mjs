@@ -17,3 +17,12 @@ export function todasKey(side = "long", pk = process.env.PRIVATE_KEY) {
   return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes(`todas-${side}`)]));
 }
 export const todasWallet = (side = "long", pk) => new ethers.Wallet(todasKey(side, pk));
+/** Cuenta del live de Agotamiento (Jose 2026-12-25: "prefiero que agotamiento tenga su propio capital"): misma derivación con la
+ *  etiqueta "agotamiento" (services/agotamiento.py la calcula igual: keccak256(llave ‖ "agotamiento")). Destino del depósito del
+ *  día con NLP_ADD_TO=agotamiento (Jose 2026-12-27: puede recibirlo tras ganar 4 reportes seguidos de la carrera). */
+export function agotKey(pk = process.env.PRIVATE_KEY) {
+  if (!pk) throw new Error("falta PRIVATE_KEY");
+  const k = pk.trim().startsWith("0x") ? pk.trim() : `0x${pk.trim()}`;
+  return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes("agotamiento")]));
+}
+export const agotWallet = (pk) => new ethers.Wallet(agotKey(pk));
