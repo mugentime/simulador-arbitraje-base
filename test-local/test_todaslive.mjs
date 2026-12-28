@@ -1,7 +1,7 @@
 // LIVE "entrar en todas" (server/todaslive.mjs): funciones puras.
 import assert from "node:assert/strict";
 import { ethers } from "ethers";
-import { deriveKey, volOf, tandaPlan, pickCoins, sizeUp, trailStep, equalizePlan, sendPlan, acct, ledgerMov, nextTanda, lotSum } from "../server/todaslive.mjs";
+import { deriveKey, volOf, tandaPlan, pickCoins, sizeUp, trailStep, equalizePlan, marginEqualizePlan, sendPlan, acct, ledgerMov, nextTanda, lotSum } from "../server/todaslive.mjs";
 
 const near = (a, b, t = 1e-9) => assert.ok(Math.abs(a - b) <= t * Math.max(1, Math.abs(b)), `${a} ≉ ${b}`);
 
@@ -53,6 +53,30 @@ const near = (a, b, t = 1e-9) => assert.ok(Math.abs(a - b) <= t * Math.max(1, Ma
   assert.deepEqual(equalizePlan({ eq: 250, free: 250 }, { eq: 0, free: 0 }), { from: "L", to: "S", usd: 125 });
   assert.equal(equalizePlan({ eq: 125.4, free: 50 }, { eq: 125, free: 50 }), null);
   assert.deepEqual(equalizePlan({ eq: 110, free: 30 }, { eq: 140, free: 4 }), { from: "S", to: "L", usd: 3.5 });
+}
+// margen de emergencia (doc 141): igualar margen/mantenimiento, no la equity
+{
+  // hoy (28 dic): L 2.82, S 3.56 → nada que hacer
+  assert.equal(marginEqualizePlan({ eq: 577.75, maint: 204.74, free: 108 }, { eq: 582.83, maint: 163.84, free: 196 }, 2.5, null), null);
+  // apretón: los cortos sueltos piden mucho mantenimiento. S 600/300 = 2.0 (bajo), L 600/60 = 10 → L manda hasta igualar
+  const p = marginEqualizePlan({ eq: 600, maint: 60, free: 500 }, { eq: 600, maint: 300, free: 0 }, 2.5, null);
+  assert.equal(p.from, "L"); assert.equal(p.to, "S");
+  near(p.usd, 400); near(p.despues.L, 200 / 60); near(p.despues.S, 1000 / 300); // las dos en 3.33
+  // emparejar la equity no habría ayudado: con equity igual S sigue en 2.0
+  assert.equal(equalizePlan({ eq: 600, free: 500 }, { eq: 600, free: 0 }), null);
+  // tope: la que manda se queda con $0.50 de margen libre
+  near(marginEqualizePlan({ eq: 600, maint: 60, free: 100.25 }, { eq: 600, maint: 300, free: 0 }, 2.5, null).usd, 99.75);
+  // sin margen libre que mandar → none (no se hace la transferencia de equity)
+  assert.deepEqual(marginEqualizePlan({ eq: 600, maint: 60, free: 0.4 }, { eq: 600, maint: 300, free: 0 }, 2.5, null), { none: true });
+  // emparejar la equity dejaría a L bajo el umbral → se reparte por margen
+  const eqp = { from: "L", to: "S", usd: 100 }; // L 500/180 = 2.78 → 400/180 = 2.22
+  const q = marginEqualizePlan({ eq: 500, maint: 180, free: 300 }, { eq: 300, maint: 60, free: 200 }, 2.5, eqp);
+  // L pide más mantenimiento: en vez de mandar $100 a S, S le manda $100 a L y las dos quedan en 3.33
+  assert.equal(q.from, "S"); near(q.usd, 100); near(q.despues.L, 600 / 180); near(q.despues.S, 200 / 60);
+  // si emparejar la equity no baja a nadie del umbral, se deja la regla de siempre
+  assert.equal(marginEqualizePlan({ eq: 500, maint: 100, free: 300 }, { eq: 300, maint: 60, free: 200 }, 2.5, eqp), null);
+  // sin posiciones en ninguna → null
+  assert.equal(marginEqualizePlan({ eq: 10, maint: 0, free: 10 }, { eq: 10, maint: 0, free: 10 }, 2.5, null), null);
 }
 // envío según el modo de cada cartera
 {

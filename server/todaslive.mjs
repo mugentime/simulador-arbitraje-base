@@ -76,6 +76,8 @@ export const CFG = {
   topup: E("TANDA_RECARGA", "1") === "1",
   topupMax: Number(E("TANDA_RECARGA_MAX", "0.5")), // tope de una tanda: fracción de equity × LEV
   expireWin: Number(E("TANDA_VENCE_ANTES_MIN", "5")) * 60_000, // lo que vence en estos minutos se cierra antes de abrir la tanda
+  // Jose 28 dic ("Agrégalo y despliégalo"; doc 141): con margen bajo, repartir por margen/mantenimiento y no por equity
+  emergX: Number(E("MARGEN_EMERGENCIA_X", "2.5")),
 };
 const COMP = () => CFG.mode === "compresion";
 const ENSAYO = () => !CFG.live && CFG.ensayoCap > 0;
@@ -149,6 +151,26 @@ export function equalizePlan(a, b, thr = CFG.eqThr) {
   const from = d > 0 ? "L" : "S", src = d > 0 ? a : b;
   const usd = Math.floor(Math.min(Math.abs(d), Math.max(0, src.free - 0.5)) * 100) / 100;
   return usd >= 0.5 ? { from, to: from === "L" ? "S" : "L", usd } : null;
+}
+/** Margen de emergencia (doc 141): si una cartera queda con margen < trig veces su mantenimiento — o si emparejar la equity la
+ *  dejaría así —, la otra le manda lo necesario para que las dos queden con la misma razón margen/mantenimiento. En un apretón la
+ *  cartera con piernas sueltas pide mucho más mantenimiento; igualar la equity la deja corta (en el backtest se liquidaba el 22 ago;
+ *  igualando la razón, no). a = L, b = S: {eq, maint, free}. eqPlan = la transferencia de equity que se iba a hacer (o null). */
+export function marginEqualizePlan(a, b, trig = CFG.emergX, eqPlan = null) {
+  const r = (x) => (x.maint > 0 ? x.eq / x.maint : Infinity);
+  let low = Math.min(r(a), r(b)) < trig;
+  if (!low && eqPlan) { // ¿emparejar la equity dejaría una cartera bajo el umbral?
+    const dL = eqPlan.from === "S" ? eqPlan.usd : -eqPlan.usd;
+    low = Math.min(r({ eq: a.eq + dL, maint: a.maint }), r({ eq: b.eq - dL, maint: b.maint })) < trig;
+  }
+  const m = a.maint + b.maint;
+  if (!low || !(m > 0)) return null;
+  const d = (b.eq * a.maint - a.eq * b.maint) / m; // > 0: S → L
+  const from = d > 0 ? "S" : "L", src = d > 0 ? b : a;
+  const usd = Math.floor(Math.min(Math.abs(d), Math.max(0, src.free - 0.5)) * 100) / 100;
+  if (usd < 0.5) return { none: true };
+  const dL = from === "S" ? usd : -usd;
+  return { from, to: from === "L" ? "S" : "L", usd, antes: { L: r(a), S: r(b) }, despues: { L: r({ eq: a.eq + dL, maint: a.maint }), S: r({ eq: b.eq - dL, maint: b.maint }) } };
 }
 /** Cómo mandar USDC de una cartera a otra según el modo de cada una (igual que server/cctphl.mjs). */
 const UNI = (m) => m === "unifiedAccount" || m === "portfolioMargin";
@@ -633,10 +655,17 @@ export class Todas {
       let [L2, S2] = await Promise.all([this.readW("L"), this.readW("S")]);
       if (ENSAYO()) [L2, S2] = this.virtual(mids);
       const ratio = (a) => (a.maint > 0 ? a.eq / a.maint : Infinity);
-      const urgent = Math.min(ratio(L2), ratio(S2)) < 2.5;
+      const urgent = Math.min(ratio(L2), ratio(S2)) < CFG.emergX;
       if (opClosed || urgent || now - (this.s.eqAt ?? 0) > H || !this.s.tandas.length) {
-        const p = equalizePlan(L2, S2);
-        if (p) { this.s.eqAt = now; await this.send(p.from, p.to, p.usd, urgent ? "margen bajo" : opClosed ? "cerró una operación" : !this.s.tandas.length ? "reparto inicial" : "cada hora").catch((e) => log(`TODAS ERROR transfer: ${e.message}`)); }
+        const p0 = equalizePlan(L2, S2);
+        // margen de emergencia (doc 141): con margen bajo (o si emparejar la equity lo dejaría bajo) se reparte por margen/mantenimiento
+        const pm = this.s.tandas.length ? marginEqualizePlan(L2, S2, CFG.emergX, p0) : null;
+        const p = pm ? (pm.none ? null : pm) : p0;
+        if (p) {
+          this.s.eqAt = now;
+          if (pm) { this.s.emergencias = (this.s.emergencias ?? 0) + 1; log(`TODAS MARGEN EMERGENCIA ${J({ de: p.from, a: p.to, usd: p.usd, margen_vs_mant_antes: { L: r6(pm.antes.L), S: r6(pm.antes.S) }, despues: { L: r6(pm.despues.L), S: r6(pm.despues.S) } })}`); }
+          await this.send(p.from, p.to, p.usd, pm ? "margen de emergencia" : urgent ? "margen bajo" : opClosed ? "cerró una operación" : !this.s.tandas.length ? "reparto inicial" : "cada hora").catch((e) => log(`TODAS ERROR transfer: ${e.message}`));
+        }
         else if (opClosed || now - (this.s.eqAt ?? 0) > H) this.s.eqAt = now;
       }
       this.state = this.summary({ L: L2, S: S2 }, mids, now);
@@ -666,7 +695,7 @@ export class Todas {
       operaciones_abiertas: ops.size, piernas_abiertas: open.length, max_operaciones_abiertas: this.s.maxOpen,
       piernas_cerradas: closed.length, piernas_trailing: closed.filter((c) => c.motivo.startsWith("trailing")).length, piernas_plazo: closed.filter((c) => c.motivo.startsWith("plazo")).length,
       pnl_bruto_cerrado_usd: r6(closed.reduce((a, c) => a + c.pnl_bruto_usd, 0)), transferencias: this.s.transfers, omitidas: this.s.omitidas, fuera_del_bot: this.s.liq, huerfanas_cerradas: this.s.huerfanas ?? 0, huerfanas_abiertas: (this.orphans ?? []).length,
-      margen_vs_mant: { L: rL, S: rS }, margen_min_vs_mant: this.s.minRatio, libre_usd: { L: r6(st.L.free), S: r6(st.S.free) }, modo: { L: st.L.mode, S: st.S.mode },
+      margen_vs_mant: { L: rL, S: rS }, margen_min_vs_mant: this.s.minRatio, emergencias_margen: this.s.emergencias ?? 0, libre_usd: { L: r6(st.L.free), S: r6(st.S.free) }, modo: { L: st.L.mode, S: st.S.mode },
     };
     if (COMP()) {
       const c = this.s.comp;
