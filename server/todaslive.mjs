@@ -91,6 +91,9 @@ export const CFG = {
   adds: E("ANADIDOS", "").split(",").map(Number).filter((x) => x > 0),
   addMin: Number(E("ANADIDO_MIN_USD", "10.5")),
   addCapX: Number(E("ANADIDO_MAX_X", "5")),
+  // Salida escrita (regla de Jose 29 dic: entrar chico con salida): si el valor de las dos carteras cae a lo metido × (1 − SALIDA_PCT),
+  // cierra todo y no abre más ("TODAS SALIDA"; queda en el estado, sobrevive a reinicios). 0 = sin salida.
+  salidaPct: Number(E("SALIDA_PCT", "0")),
   envio: { label: E("ENVIAR_A_ETIQUETA", ""), usd: Number(E("ENVIAR_USD", "0")), id: E("ENVIAR_ID", ""), minX: Number(E("ENVIAR_MIN_X", "3")) },
 };
 const COMP = () => CFG.mode === "compresion";
@@ -718,8 +721,13 @@ export class Todas {
       await this.closeOrphans(mids).catch((e) => log(`TODAS ERROR huérfanas: ${e.message}`));
       let opClosed = false;
 
+      // 0) salida escrita
+      if (CFG.salidaPct > 0 && !this.s.salida && !ENSAYO() && this.s.startMs) {
+        const met = this.metido(), eq0 = L.eq + S.eq;
+        if (met > 0 && eq0 <= met * (1 - CFG.salidaPct)) { this.s.salida = { t: now, equity: r6(eq0), metido: r6(met) }; this.save(); log(`TODAS SALIDA ${J({ ...this.s.salida, salida_pct: CFG.salidaPct, accion: "cierro todo y no abro más" })}`); }
+      }
       // 1) parar todo
-      if (CFG.stop) {
+      if (CFG.stop || this.s.salida) {
         for (const l of this.s.lots.filter((x) => x.open)) await this.closeLot(l, "TODAS_STOP", mids);
       } else {
         // 2) trailing y plazo de cada lote
@@ -797,7 +805,7 @@ export class Todas {
       estrategia: `LIVE entrar en todas: long + short en las monedas más volátiles (≥ ${CFG.levMin}x), trailing ${CFG.trail * 100} % solo en ganancia, ${CFG.holdH} h, ${CFG.lev}x cruzado, 2 carteras, mín. $${CFG.minLeg} por pierna${CFG.reopen ? "" : ", nunca reabre"}${CFG.adds.length ? `, piramide (añadidos ${CFG.adds.map((x) => `${x * 100} %`).join("/")} al cruzar la media de 1 h)` : ""}`,
       reabre: CFG.reopen, envios: this.s.envios ?? [],
       ...(CFG.adds.length ? { piramide: { anadidos_pct: CFG.adds, anadidos: this.s.pir?.anadidos ?? 0, omitidos: this.s.pir?.omitidos ?? 0, nocional_anadido_usd: r6(this.s.pir?.usd ?? 0), piernas_abiertas_con_anadidos: open.filter((l) => (l.adds ?? 0) > 0).length } } : {}),
-      live: CFG.live, stop: CFG.stop, cartera_long: this.addr.L, cartera_short: this.addr.S, inicio: start, ahora: now, dias: r6(dias),
+      live: CFG.live, stop: CFG.stop, ...(CFG.salidaPct > 0 ? { salida_pct: CFG.salidaPct, salida_equity_usd: r6(this.metido() * (1 - CFG.salidaPct)), salida: this.s.salida ?? null } : {}), cartera_long: this.addr.L, cartera_short: this.addr.S, inicio: start, ahora: now, dias: r6(dias),
       metido_usd: r6(metido), depositos: [...this.s.ledger.L.map((m) => ({ ...m, cartera: "L" })), ...this.s.ledger.S.map((m) => ({ ...m, cartera: "S" }))].sort((a, b) => a.t - b.t),
       equity_total: r6(eq), equity_long: r6(st.L.eq), equity_short: r6(st.S.eq), pnl_usd: r6(pnl), pnl_pct: metido > 0 ? r6((pnl / metido) * 100) : null,
       pct_dia: metido > 0 && dias > 0 ? r6(((1 + pnl / metido) ** (1 / dias) - 1) * 100) : null,
