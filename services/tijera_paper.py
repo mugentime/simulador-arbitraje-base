@@ -9,6 +9,9 @@ MODE=piramide: regla de paper-todas (tanda diaria 14:00 UTC, top 30 % más volá
 MODE=noreabre (Jose 28 dic, doc 141): la regla de paper-todas pero sin reabrir (solo entra la tanda diaria), con margen de
   emergencia (si una cartera baja de MARGEN_EMERGENCIA_X veces su mantenimiento, se igualan las razones margen/mantenimiento,
   como live-todas desde ab45797). En el mismo RESUMEN va "regla_actual": la misma réplica reabriendo, para comparar.
+  VARIANTES (Jose 30 dic, doc 145): JSON {nombre: {"trail": 0.04, "hedge": 0.5}} con variantes de "nunca reabrir" que se
+  simulan con las mismas velas y salen en "variantes" del RESUMEN. trail = ancho del trailing; hedge = fracción del neto
+  (nocional de largos − cortos) que se cubre con BTC, reajustada al cierre de cada hora si se aleja HEDGE_BAND de la equity.
 Dos carteras virtuales (longs / shorts), $CAPITAL/2 cada una, margen cruzado. Al cerrar una operación se igualan.
 Se reconstruye todo desde INICIO_MS en cada ciclo (velas de 15 min), así un reinicio no pierde nada.
 Logs: ARRANQUE, UNIVERSO, ENTRADA, ANADIDO, CIERRE, LIQ, RESUMEN (cada hora), ERROR. Prefijo PFX.
@@ -35,6 +38,8 @@ ADDS = [] if (os.environ.get("NO_ADDS") == "1" or MODE == "noreabre") else [0.5,
 REABRIR = os.environ.get("REABRIR", "0" if MODE == "noreabre" else "1") == "1"
 EMERG_X = float(os.environ.get("MARGEN_EMERGENCIA_X", "2.5" if MODE == "noreabre" else "0"))  # 0 = sin margen de emergencia
 TANDA = MODE in ("piramide", "noreabre")
+VARIANTES = json.loads(os.environ.get("VARIANTES", "{}")) if MODE == "noreabre" else {}
+HEDGE_BAND = float(os.environ.get("HEDGE_BAND", "0.05"))
 LEV_CAP = 5.0
 API = "https://api.hyperliquid.xyz/info"
 H = 3600_000; Q = 900_000
@@ -65,7 +70,9 @@ def refresh_meta():
 
 def candidates():
     # monedas a seguir (con margen: se filtra fino por día con las velas)
-    return [c for c, m in META.items() if m["lev"] >= LEV_MIN and m["vol_usd"] >= VOL_MIN * 0.3]
+    out = [c for c, m in META.items() if m["lev"] >= LEV_MIN and m["vol_usd"] >= VOL_MIN * 0.3]
+    if any(v.get("hedge") for v in VARIANTES.values()) and "BTC" in META and "BTC" not in out: out.append("BTC")
+    return out
 
 def fetch(coin, start):
     out = []; s = start; end = int(time.time() * 1000)
@@ -136,8 +143,10 @@ class Leg:
     def upnl(s, px): return s.side * (px - s.avg) * s.units
     def notional(s, px): return s.units * px
 
-def simulate(now_ms, adds=None, reopen=None, emerg=None):
+def simulate(now_ms, adds=None, reopen=None, emerg=None, trail=None, hedge=0.0):
     ADDSL = ADDS if adds is None else adds
+    TR = TRAIL if trail is None else trail
+    hb = 0.0; btc_prev = None; hedge_pnl = 0.0; hedge_fees = 0.0; n_hedge = 0
     REOPEN = REABRIR if reopen is None else reopen
     EMX = EMERG_X if emerg is None else emerg
     n_emerg = 0
@@ -183,6 +192,10 @@ def simulate(now_ms, adds=None, reopen=None, emerg=None):
             b = BARS[c].get(t)
             if b: pxmap[c] = b[4]; last_px[c] = b[4]
             elif c in last_px: pxmap[c] = last_px[c]
+        if hedge and "BTC" in pxmap:
+            if btc_prev is not None and hb:
+                g = hb * (pxmap["BTC"] - btc_prev); eq_cash[1] += g / 2; eq_cash[-1] += g / 2; hedge_pnl += g
+            btc_prev = pxmap["BTC"]
         hour_close = (t + Q) % H == 0   # esta vela cierra la hora
         hclose_ms = t + Q
         # ---- universo (diario a la hora de entrada, o al inicio)
@@ -218,12 +231,12 @@ def simulate(now_ms, adds=None, reopen=None, emerg=None):
                 if expire: close_leg(op, lg, cl, "plazo", t + Q); continue
                 a = lg.avg
                 if lg.side == 1:
-                    st = lg.peak * (1 - TRAIL)
-                    if lg.peak >= a * (1 + TRAIL) and lo <= st and st > a: close_leg(op, lg, st, "trail", t + Q)
+                    st = lg.peak * (1 - TR)
+                    if lg.peak >= a * (1 + TR) and lo <= st and st > a: close_leg(op, lg, st, "trail", t + Q)
                     else: lg.peak = max(lg.peak, hi)
                 else:
-                    st = lg.peak * (1 + TRAIL)
-                    if lg.peak <= a * (1 - TRAIL) and hi >= st and st < a: close_leg(op, lg, st, "trail", t + Q)
+                    st = lg.peak * (1 + TR)
+                    if lg.peak <= a * (1 - TR) and hi >= st and st < a: close_leg(op, lg, st, "trail", t + Q)
                     else: lg.peak = min(lg.peak, lo)
             if not any(lg.open for lg in op["legs"]):
                 op["done"] = True
@@ -262,6 +275,14 @@ def simulate(now_ms, adds=None, reopen=None, emerg=None):
                         if wallet_notional(lg.side, pxmap) + add > LEV_CAP * max(wallet_eq(lg.side, pxmap), 1e-9): continue
                         lg.units += add / px; lg.cost += add; lg.fees += add * FEE; lg.adds += 1; n_adds += 1
                         events.append(("ANADIDO", hclose_ms, {"moneda": c, "lado": "long" if lg.side == 1 else "short", "n": lg.adds, "usd": add, "precio": px, "promedio": lg.avg}))
+        # ---- cobertura del neto con BTC (al cierre de la hora)
+        if hedge and hour_close and "BTC" in pxmap:
+            net = wallet_notional(1, pxmap) - wallet_notional(-1, pxmap); tgt = -hedge * net; cur = hb * pxmap["BTC"]
+            eqt = wallet_eq(1, pxmap) + wallet_eq(-1, pxmap)
+            if abs(tgt - cur) > HEDGE_BAND * max(eqt, 1.0):
+                f = abs(tgt - cur) * FEE; eq_cash[1] -= f / 2; eq_cash[-1] -= f / 2; hedge_fees += f; fees_total += f
+                hb = tgt / pxmap["BTC"]; n_hedge += 1
+                events.append(("COBERTURA", hclose_ms, {"neto_usd": net, "btc_usd": tgt, "precio": pxmap["BTC"]}))
         # ---- margen de emergencia: igualar margen/mantenimiento si una cartera baja de EMX (como live-todas)
         if EMX > 0:
             mmk = {s: sum(lg.notional(pxmap.get(lg.coin, lg.avg)) / (2 * META.get(lg.coin, {}).get("lev", 5)) for o in ops for lg in o["legs"] if lg.open and lg.side == s) for s in (1, -1)}
@@ -310,6 +331,11 @@ def simulate(now_ms, adds=None, reopen=None, emerg=None):
         "uso_max_long_x": max_use[1], "uso_max_short_x": max_use[-1], "liquidaciones": liqs,
         "funding": "no incluido", "reabre": REOPEN, "margen_emergencia_x": EMX, "emergencias_margen": n_emerg,
     }
+    if hedge:
+        summ.update({"cobertura_btc": hedge, "cobertura_btc_usd": hb * pxmap.get("BTC", 0), "cobertura_pnl_usd": hedge_pnl - hedge_fees,
+                     "cobertura_comisiones_usd": hedge_fees, "cobertura_reajustes": n_hedge,
+                     "neto_usd": wallet_notional(1, pxmap) - wallet_notional(-1, pxmap)})
+    if trail is not None: summ["trail"] = TR
     if MODE == "noreabre":
         pass
     elif MODE == "piramide":
@@ -333,6 +359,13 @@ def main():
                 b, _ = simulate(now_ms, reopen=True, emerg=0.0)
                 summ["regla_actual"] = {k: b[k] for k in ("equity_total", "pnl_usd", "pnl_pct", "pct_dia", "pnl_cerrado_usd", "no_realizado_usd", "piernas_abiertas", "piernas_cerradas", "uso_max_long_x", "uso_max_short_x", "liquidaciones")}
                 summ["diferencia_vs_regla_actual_usd"] = summ["pnl_usd"] - b["pnl_usd"]
+                if VARIANTES:
+                    vs = {}
+                    for name, v in VARIANTES.items():
+                        r, _ = simulate(now_ms, trail=v.get("trail"), hedge=float(v.get("hedge", 0)))
+                        vs[name] = {k: r[k] for k in ("pnl_usd", "pct_dia", "pnl_cerrado_usd", "no_realizado_usd", "comisiones_usd", "piernas_abiertas", "piernas_cerradas", "piernas_trailing", "piernas_plazo", "uso_max_long_x", "uso_max_short_x", "liquidaciones", "trail", "cobertura_btc", "cobertura_btc_usd", "cobertura_pnl_usd", "cobertura_reajustes", "neto_usd") if k in r}
+                        vs[name]["diferencia_vs_nunca_reabrir_usd"] = r["pnl_usd"] - summ["pnl_usd"]
+                    summ["variantes"] = vs
             if MODE == "piramide" and ADDS:
                 b, _ = simulate(now_ms, adds=[])
                 summ["base_sin_anadidos"] = {k: b[k] for k in ("equity_total", "pnl_usd", "pnl_pct", "pct_dia", "pnl_cerrado_usd", "no_realizado_usd", "piernas_cerradas", "uso_max_long_x", "uso_max_short_x", "liquidaciones")}
@@ -357,6 +390,9 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "once":
         refresh_meta(); update_candles(); s, ev = simulate(int(time.time() * 1000))
+        for name, v in VARIANTES.items():
+            r, _ = simulate(int(time.time() * 1000), trail=v.get("trail"), hedge=float(v.get("hedge", 0)))
+            print(name, json.dumps({k: r[k] for k in r if k not in ("universo", "estrategia")}, default=str))
         print(json.dumps(s, indent=1, default=str)[:3000]); print("eventos", len(ev))
     else:
         main()
