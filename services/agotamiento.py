@@ -23,7 +23,14 @@ import json, os, time, math, sys, random, threading, traceback, bisect
 import urllib.request, urllib.error
 
 MODE = os.environ.get("MODE", "paper").strip().lower()
-VERSION = "v3" if MODE == "paper" else "live-1"
+# Live: qué variante copia (LIVE_VAR: B por omisión; E4 = B sin filtro BTC, Jose 29 dic 2026 "Echa a andar el live" de E4) y con qué
+# etiqueta se deriva su cuenta (WALLET_LABEL: "agotamiento" por omisión = la cuenta de B; E4 usa "agotamiento-e4").
+LIVE_VAR = os.environ.get("LIVE_VAR", "B").strip().upper()
+WALLET_LABEL = os.environ.get("WALLET_LABEL", "agotamiento").strip()
+# Salida escrita (regla de Jose 29 dic: entrar chico con salida): si la equity cae a metido × (1 − SALIDA_PCT), cierra todo y deja de
+# abrir para siempre (queda en el estado de la cuenta: no se reabre al reiniciar mientras la equity siga debajo). 0 = sin salida.
+SALIDA_PCT = float(os.environ.get("SALIDA_PCT", "0"))
+VERSION = "v3" if MODE == "paper" else ("live-1" if LIVE_VAR == "B" else f"live-1-{LIVE_VAR.lower()}")
 U = "https://api.hyperliquid.xyz/info"
 WS_URL = "wss://api.hyperliquid.xyz/ws"
 CAPITAL = float(os.environ.get("CAPITAL", "1000"))
@@ -47,8 +54,12 @@ UNIV = list(dict.fromkeys(ALL + UNIV))  # universo amplio = las 37 + las de la l
 
 B = dict(coins=ALL, L=36, vrat=0.5, clim=2.0, H=144, slots=2, btc=True, maxnew=1, trail=None)
 if MODE == "live":
-    VARS = {"B": dict(B, desc="37 monedas, 2 lugares + filtro BTC + 1 por vela (réplica del paper)")}
-    REF = {"B": 1.94}
+    _LIVE_DEFS = {"B": dict(B, desc="37 monedas, 2 lugares + filtro BTC + 1 por vela (réplica del paper)"),
+                  "E4": dict(B, btc=False, desc="37 monedas, 2 lugares, sin filtro BTC (réplica de E4 del paper de eficiencia)")}
+    if LIVE_VAR not in _LIVE_DEFS:
+        raise SystemExit(f"LIVE_VAR {LIVE_VAR} desconocida (opciones: {', '.join(_LIVE_DEFS)})")
+    VARS = {LIVE_VAR: _LIVE_DEFS[LIVE_VAR]}
+    REF = {"B": 1.94, "E4": None}
 else:
     VARS = {
         "B0": dict(B, desc="control: B igual (37 monedas, 2 lugares, filtro BTC)"),
@@ -339,7 +350,7 @@ def process(S, T):
                     vs["post"]["ops"] += 1
                 log(f"AGOT-{k} CIERRE {c} {'CORTO' if p['side']<0 else 'LARGO'} {why} vela {mx(t)} entrada {p['e']:.6g} salida {px:.6g} "
                     f"neto {r*100:+.2f}% pnl ${pnl:+.2f} equity ${vs['eq']:.2f}")
-                if MODE == "live" and k == "B":
+                if MODE == "live" and k == LIVE_VAR:
                     EVENTS.append(("close", dict(coin=c, side=p["side"], why=why, px=px, t=t, T=T, r=r, t_in=p["t_in"], e=p["e"])))
                 if vs["eq"] <= CAPITAL * 0.1:
                     vs["liq"] += 1
@@ -384,7 +395,7 @@ def process(S, T):
                 new += 1
                 vs["max_abiertas"] = max(vs["max_abiertas"], len(vs["pos"]))
                 log(tag, f"ENTRADA {e:.6g} vela {mx(t_cur)} nocional ${notional:.2f}" + ("" if T in stores[c] else " (sin vela aún: último cierre)"))
-                if MODE == "live" and k == "B":
+                if MODE == "live" and k == LIVE_VAR:
                     EVENTS.append(("open", dict(coin=c, side=s["side"], e=e, stop=stop, t_in=t_cur, T=T, frac=LEV / V["slots"])))
         # eficiencia de capital: nocional abierto ÷ equity cerrada, por vela
         if T >= inicio:
@@ -445,7 +456,7 @@ def live_setup():
     if not pk:
         raise SystemExit("falta PRIVATE_KEY")
     kb = bytes.fromhex(pk[2:] if pk.startswith("0x") else pk)
-    acct = Account.from_key(keccak(kb + b"agotamiento"))
+    acct = Account.from_key(keccak(kb + WALLET_LABEL.encode()))
     LV.update(acct=acct, me=acct.address, ex=None, lots={}, lev_ok=set(), errores=0, omitidas=0, trades=[],
               info=Info(constants.MAINNET_API_URL, skip_ws=True), consts=constants, ledger=None, ledger_t=0,
               entries=os.environ.get("LIVE_ENTRIES", "1") == "1", close_all=os.environ.get("CLOSE_ALL", "0") == "1",
@@ -688,7 +699,7 @@ def live_handle(ev_kind, ev):
 
 def live_reconcile(S, acc):
     """Al arrancar: adopta las posiciones de Hyperliquid que la réplica tiene abiertas; cierra las que la réplica ya cerró."""
-    vs = S["vars"]["B"]
+    vs = S["vars"][LIVE_VAR]
     open_p = {p["coin"]: p for p in vs["pos"] if LIVE_T0[0] and p["t_in"] >= LIVE_T0[0]}
     for c, hp in acc["pos"].items():
         side = 1 if float(hp["szi"]) > 0 else -1
@@ -757,7 +768,7 @@ def resumen_live(S, acc, now):
         except Exception as e:
             log(f"AGOT-LIVE ERROR fills: {e}")
     gan = acc["equity"] - metido if metido else None
-    vs = S["vars"]["B"]
+    vs = S["vars"][LIVE_VAR]
     pg = vs["post"]["g"]
     unreal_p = 0.0
     for p in vs["pos"]:
@@ -766,7 +777,7 @@ def resumen_live(S, acc, now):
             if last:
                 unreal_p += p["notional"] * p["side"] * (last - p["e"]) / p["e"] / vs["eq"]
     tr = LV["trades"]
-    out = {"estrategia": "LIVE Agotamiento 5x · variante B (37 monedas, 2 lugares, filtro BTC) · copia de la réplica del paper",
+    out = {"estrategia": f"LIVE Agotamiento 5x · variante {LIVE_VAR} ({VARS[LIVE_VAR]['desc']}) · copia de la réplica del paper",
            "version": VERSION, "cuenta": LV["me"], "ahora": now, "desde_mx": mx(t0) if t0 else None, "dias": round(dias, 3),
            "metido_usd": round(metido, 4), "equity_usd": round(acc["equity"], 4), "ganancia_usd": round(gan, 4) if gan is not None else None,
            "ganancia_pct": round(gan / metido * 100, 3) if gan is not None and metido else None,
@@ -779,10 +790,12 @@ def resumen_live(S, acc, now):
            "paper_mismo_periodo_pct": round((pg - 1) * 100, 3) if t0 else None,
            "paper_mismo_periodo_con_abierto_pct": round((pg * (1 + unreal_p) - 1) * 100, 3) if t0 else None,
            "paper_mismo_periodo_operaciones": vs["post"]["ops"],
-           "paper_B_desde_21dic": {"equity_cerrado": round(vs["eq"], 2), "pnl_usd": round(vs["eq"] - CAPITAL, 2), "operaciones": vs["ops"]},
+           ("paper_B_desde_21dic" if LIVE_VAR == "B" else f"paper_{LIVE_VAR}_desde_inicio"): {"equity_cerrado": round(vs["eq"], 2), "pnl_usd": round(vs["eq"] - CAPITAL, 2), "operaciones": vs["ops"]},
            "comparacion_por_operacion": [{k: t.get(k) for k in ("coin", "side", "t_in", "px", "e_paper", "salida", "paper_salida",
                                                                  "neto_pct", "paper_neto_pct", "motivo")} for t in tr[-20:]],
-           "entradas_activas": LV["entries"] and not LV["close_all"], "ws_reconexiones": WS["reconexiones"],
+           "entradas_activas": LV["entries"] and not LV["close_all"] and not LV.get("salida"), "ws_reconexiones": WS["reconexiones"],
+           "salida_pct": SALIDA_PCT or None, "salida_equity_usd": round(metido * (1 - SALIDA_PCT), 2) if SALIDA_PCT and metido else None,
+           "salida_activada": bool(LV.get("salida")),
            "http_429_ultima_hora": N429["n"]}
     N429["n"] = 0
     return out
@@ -863,6 +876,14 @@ def main():
                         log(f"AGOT-LIVE AVISO evento viejo ({kind} {ev['coin']} vela {mx(ev['T'])}): no se copia")
                         continue
                     live_handle(kind, ev)
+                if SALIDA_PCT > 0 and LIVE_T0[0] and not LV.get("salida") and time.time() - LV.get("salida_t", 0) > 60:
+                    LV["salida_t"] = time.time()
+                    metido = sum(m["usd"] for m in ledger_movs())
+                    eq = account()["equity"]
+                    if metido > 0 and eq <= metido * (1 - SALIDA_PCT):
+                        LV.update(salida=True, entries=False, close_all=True)
+                        log(f"AGOT-LIVE SALIDA equity ${eq:.2f} ≤ ${metido * (1 - SALIDA_PCT):.2f} (metido ${metido:.2f} − {SALIDA_PCT*100:.0f} %): "
+                            f"cierra todo y no abre más")
                 if LV["close_all"]:
                     for c in list(LV["lots"]):
                         live_close(c, "manual (CLOSE_ALL)")
