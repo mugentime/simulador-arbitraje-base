@@ -84,6 +84,13 @@ export const CFG = {
   // envío único a otro live derivado de la misma llave (Jose 29 dic: "Partir Tijera en dos"): en la próxima tanda, después de cerrar
   // lo que vence, manda hasta ENVIAR_USD a la cartera <ENVIAR_A_ETIQUETA>-long, mitad de cada cartera, sin dejar ninguna con margen
   // < ENVIAR_MIN_X veces su mantenimiento. Una sola vez por ENVIAR_ID (queda en el estado).
+  // Piramide (Jose 30 dic: "Centraliza todo para que alcance para abrir piramide"; regla de paper-tijera-piramide): a una pierna que va
+  // en ganancia, al cierre de cada hora en que cruza a su favor la media de Bollinger (20 velas de 1 h), se le añade ANADIDOS[n] × su
+  // nocional original (máximo len(ANADIDOS) añadidos; el paper usa 0.5,0.25,0.125). El trailing sigue sobre el precio promedio. No se
+  // añade si la orden queda bajo ANADIDO_MIN_USD (Hyperliquid pide $10) ni si la cartera pasaría de ANADIDO_MAX_X veces su valor.
+  adds: E("ANADIDOS", "").split(",").map(Number).filter((x) => x > 0),
+  addMin: Number(E("ANADIDO_MIN_USD", "10.5")),
+  addCapX: Number(E("ANADIDO_MAX_X", "5")),
   envio: { label: E("ENVIAR_A_ETIQUETA", ""), usd: Number(E("ENVIAR_USD", "0")), id: E("ENVIAR_ID", ""), minX: Number(E("ENVIAR_MIN_X", "3")) },
 };
 const COMP = () => CFG.mode === "compresion";
@@ -260,6 +267,16 @@ export function compUniverse(rows, { levMin = CFG.levMin, volMin = CFG.volMin, o
 }
 /** Pierna de compresión: LEG_PCT del valor total; 0 si queda bajo el mínimo por orden. */
 export function compLeg(eqTotal, { legPct = CFG.legPct, minLeg = CFG.minLeg } = {}) { const u = eqTotal * legPct; return u >= minLeg ? u : 0; }
+/** Piramide: ¿la última hora cerrada cruzó a favor de la media de Bollinger (20 velas de 1 h)? hours = [{t, c}] cerradas, en orden.
+ *  Igual que el paper: largo si la hora anterior cerró ≤ su media y la última cerró > su media; corto al revés. null si no cruza. */
+export function midCross(hours, side) {
+  if (!hours || hours.length < 21) return null;
+  const c = hours.map((h) => h.c), n = c.length;
+  const mid = (i) => c.slice(i - 19, i + 1).reduce((a, b) => a + b, 0) / 20;
+  const m1 = mid(n - 1), m0 = mid(n - 2), p0 = c[n - 2], p1 = c[n - 1];
+  const ok = side > 0 ? p0 <= m0 && p1 > m1 && m0 < p1 : p0 >= m0 && p1 < m1 && m0 > p1;
+  return ok ? { c: p1, mid: m1, prev: p0, prevMid: m0 } : null;
+}
 /** ¿Cabe una pierna más de `add` en una cartera con nocional `ntl` y valor `eq` sin pasar de `cap` veces? */
 export const fitsCap = (ntl, add, eq, cap = CFG.useCap) => eq > 0 && ntl + add <= cap * eq + 1e-9;
 /** Última hora de universo (cierre de la hora ENTRY_HOUR_UTC) en o antes de `hclose`. */
@@ -406,8 +423,8 @@ export class Todas {
       return false;
     }
     const dl = deadline ? { deadline } : {};
-    this.s.lots.push({ op, coin, w: "L", side: 1, sz: a.sz, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true, ...dl });
-    this.s.lots.push({ op, coin, w: "S", side: -1, sz: b.sz, entry: b.px, peak: b.px, t, tanda: tanda.id, open: true, ...dl });
+    this.s.lots.push({ op, coin, w: "L", side: 1, sz: a.sz, entry: a.px, peak: a.px, t, tanda: tanda.id, open: true, base: r6(a.sz * a.px), adds: 0, ...dl });
+    this.s.lots.push({ op, coin, w: "S", side: -1, sz: b.sz, entry: b.px, peak: b.px, t, tanda: tanda.id, open: true, base: r6(b.sz * b.px), adds: 0, ...dl });
     if (ENSAYO()) this.s.comp.simFees += 2 * a.sz * a.px * CFG.fee;
     this.s.ops[op] = { coin, tanda: tanda.id, usd, t, reopen_at: null };
     log(`TODAS ENTRADA ${coin} ${J({ op, why, tanda: tanda.id, long: { sz: a.sz, px: a.px }, short: { sz: b.sz, px: b.px }, nocional: r6(a.sz * a.px), simulado: !CFG.live })}`);
@@ -641,6 +658,50 @@ export class Todas {
       await this.closeLot(lots[0].l, "margen bajo", mids);
     }
   }
+  /** Piramide: al cierre de cada hora (20 s después), añade a las piernas en ganancia que cruzaron a su favor la media de Bollinger. */
+  async addStep(now, st, mids) {
+    const hclose = Math.floor(now / H) * H;
+    this.s.pir ??= { lastHour: 0, anadidos: 0, omitidos: 0, usd: 0 };
+    if (now < hclose + 20_000 || this.s.pir.lastHour >= hclose) return;
+    this.s.pir.lastHour = hclose;
+    const lots = this.s.lots.filter((l) => l.open && l.base > 0 && (l.adds ?? 0) < CFG.adds.length);
+    if (!lots.length) { this.save(); return; }
+    const hrs = new Map();
+    for (const coin of new Set(lots.map((l) => l.coin))) {
+      try {
+        const cs = await this.info.candleSnapshot({ coin, interval: "1h", startTime: hclose - 24 * H, endTime: hclose });
+        hrs.set(coin, cs.map((x) => ({ t: Number(x.t), c: Number(x.c) })).filter((x) => x.t + H <= hclose).sort((a, b) => a.t - b.t));
+      } catch (e) { log(`TODAS ERROR velas ${coin}: ${e.message}`); }
+      await new Promise((r) => setTimeout(r, Number(process.env.VOL_PAUSE_MS ?? 600)));
+    }
+    mids = (await this.info.allMids().catch(() => null)) ?? mids;
+    if (ENSAYO()) [st.L, st.S] = this.virtual(mids); else [st.L, st.S] = await this.readBoth(mids);
+    const ntl = (w) => this.s.lots.filter((l) => l.open && l.w === w).reduce((a, l) => a + l.sz * Number(mids[l.coin] ?? l.entry), 0);
+    for (const l of lots) {
+      const x = midCross(hrs.get(l.coin), l.side);
+      if (!x || !((x.c - l.entry) * l.side > 0)) continue; // como el paper: cruce a favor y la pierna en ganancia al cierre de la hora
+      const n = l.adds ?? 0, add = l.base * CFG.adds[n], px = Number(mids[l.coin]), m = this.meta.get(l.coin);
+      let why = null;
+      if (!m || !(px > 0)) why = "sin precio";
+      else if (add < CFG.addMin) why = `orden bajo $${CFG.addMin}`;
+      else if (!fitsCap(ntl(l.w), add, st[l.w].eq, CFG.addCapX)) why = `pasaría de ${CFG.addCapX}x (${(ntl(l.w) / Math.max(st[l.w].eq, 1e-9)).toFixed(2)}x)`;
+      else if (CFG.live) { const lev = Math.min(CFG.lev, m.maxLev); if (st[l.w].free < (add / lev) * 1.05) why = "sin margen libre"; }
+      const info = { op: l.op, n: n + 1, usd: r6(add), cierre_hora: x.c, media: r6(x.mid), promedio_antes: r6(l.entry) };
+      if (why) { this.s.pir.omitidos++; log(`TODAS ANADIDO OMITIDO ${l.coin} ${l.w} ${J({ ...info, motivo: why })}`); continue; }
+      let f = { sz: sizeUp(add, px, m.szDec), px };
+      if (CFG.live) {
+        await this.setLev(l.w, l.coin);
+        f = await this.orderRetry(l.w, l.coin, l.side > 0, f.sz, await this.freshPx(l.coin, px), 1, false, "añadido");
+        if (!(f.sz > 0)) { this.s.pir.omitidos++; continue; }
+      }
+      l.entry = (l.entry * l.sz + f.px * f.sz) / (l.sz + f.sz); l.sz = r6(l.sz + f.sz); l.adds = n + 1;
+      this.s.pir.anadidos++; this.s.pir.usd += f.sz * f.px;
+      if (ENSAYO()) this.s.comp.simFees += f.sz * f.px * CFG.fee;
+      else { const lev = Math.min(CFG.lev, m.maxLev); st[l.w].free -= (f.sz * f.px) / lev; }
+      log(`TODAS ANADIDO ${l.coin} ${l.w} ${J({ ...info, sz: f.sz, px: f.px, nocional: r6(f.sz * f.px), promedio: r6(l.entry), sz_total: l.sz, simulado: !CFG.live })}`);
+    }
+    this.save();
+  }
   metido() { if (ENSAYO()) return CFG.ensayoCap; return [...this.s.ledger.L, ...this.s.ledger.S].reduce((a, m) => a + m.usd, 0) + Number(process.env.DEPOSITOS_EXTRA_USD ?? 0); }
 
   async tick() {
@@ -670,6 +731,8 @@ export class Todas {
           const ts = trailStep(l, px); l.peak = ts.peak;
           if (ts.hit) await this.closeLot(l, `trailing ${(CFG.trail * 100).toFixed(1)} %`, mids);
         }
+        // 2b) piramide: añadidos al cierre de cada hora
+        if (CFG.adds.length && !COMP()) await this.addStep(now, st, mids).catch((e) => log(`TODAS ERROR añadidos: ${e.message}`));
         // 3) operaciones con las dos piernas cerradas: reabrir en la siguiente vela de 15 min (antes del plazo)
         for (const [op, o] of Object.entries(this.s.ops)) {
           if (this.s.lots.some((l) => l.op === op && l.open)) continue;
@@ -731,8 +794,9 @@ export class Todas {
     const dias = start ? (now - start) / (24 * H) : 0, pnl = eq - metido;
     const last = this.s.tandas.at(-1);
     const s = {
-      estrategia: `LIVE entrar en todas: long + short en las monedas más volátiles (≥ ${CFG.levMin}x), trailing ${CFG.trail * 100} % solo en ganancia, ${CFG.holdH} h, ${CFG.lev}x cruzado, 2 carteras, mín. $${CFG.minLeg} por pierna${CFG.reopen ? "" : ", nunca reabre"}`,
+      estrategia: `LIVE entrar en todas: long + short en las monedas más volátiles (≥ ${CFG.levMin}x), trailing ${CFG.trail * 100} % solo en ganancia, ${CFG.holdH} h, ${CFG.lev}x cruzado, 2 carteras, mín. $${CFG.minLeg} por pierna${CFG.reopen ? "" : ", nunca reabre"}${CFG.adds.length ? `, piramide (añadidos ${CFG.adds.map((x) => `${x * 100} %`).join("/")} al cruzar la media de 1 h)` : ""}`,
       reabre: CFG.reopen, envios: this.s.envios ?? [],
+      ...(CFG.adds.length ? { piramide: { anadidos_pct: CFG.adds, anadidos: this.s.pir?.anadidos ?? 0, omitidos: this.s.pir?.omitidos ?? 0, nocional_anadido_usd: r6(this.s.pir?.usd ?? 0), piernas_abiertas_con_anadidos: open.filter((l) => (l.adds ?? 0) > 0).length } } : {}),
       live: CFG.live, stop: CFG.stop, cartera_long: this.addr.L, cartera_short: this.addr.S, inicio: start, ahora: now, dias: r6(dias),
       metido_usd: r6(metido), depositos: [...this.s.ledger.L.map((m) => ({ ...m, cartera: "L" })), ...this.s.ledger.S.map((m) => ({ ...m, cartera: "S" }))].sort((a, b) => a.t - b.t),
       equity_total: r6(eq), equity_long: r6(st.L.eq), equity_short: r6(st.S.eq), pnl_usd: r6(pnl), pnl_pct: metido > 0 ? r6((pnl / metido) * 100) : null,
