@@ -26,3 +26,11 @@ export function agotKey(pk = process.env.PRIVATE_KEY) {
   return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes("agotamiento")]));
 }
 export const agotWallet = (pk) => new ethers.Wallet(agotKey(pk));
+/** Carteras del live "nunca reabrir" de Tijera (Jose 2026-12-29: "Partir Tijera en dos"): etiquetas "tijera-nr-long" / "tijera-nr-short",
+ *  igual que server/todaslive.mjs con WALLET_LABEL=tijera-nr. Destino del depósito del día con NLP_ADD_TO=tijera-nr. */
+export function nrKey(side = "long", pk = process.env.PRIVATE_KEY) {
+  if (!pk) throw new Error("falta PRIVATE_KEY");
+  const k = pk.trim().startsWith("0x") ? pk.trim() : `0x${pk.trim()}`;
+  return ethers.keccak256(ethers.concat([ethers.getBytes(k), ethers.toUtf8Bytes(`tijera-nr-${side}`)]));
+}
+export const nrWallet = (side = "long", pk) => new ethers.Wallet(nrKey(side, pk));

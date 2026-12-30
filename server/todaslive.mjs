@@ -78,6 +78,13 @@ export const CFG = {
   expireWin: Number(E("TANDA_VENCE_ANTES_MIN", "5")) * 60_000, // lo que vence en estos minutos se cierra antes de abrir la tanda
   // Jose 28 dic ("Agrégalo y despliégalo"; doc 141): con margen bajo, repartir por margen/mantenimiento y no por equity
   emergX: Number(E("MARGEN_EMERGENCIA_X", "2.5")),
+  // Jose 29 dic ("nunca vamos a tener una comparacion en vivo si no entramos en vivo"; doc 142): REABRIR=0 = "nunca reabrir"
+  // (solo entra la tanda diaria; una operación cerrada antes del plazo no se vuelve a abrir)
+  reopen: E("REABRIR", "1") === "1",
+  // envío único a otro live derivado de la misma llave (Jose 29 dic: "Partir Tijera en dos"): en la próxima tanda, después de cerrar
+  // lo que vence, manda hasta ENVIAR_USD a la cartera <ENVIAR_A_ETIQUETA>-long, mitad de cada cartera, sin dejar ninguna con margen
+  // < ENVIAR_MIN_X veces su mantenimiento. Una sola vez por ENVIAR_ID (queda en el estado).
+  envio: { label: E("ENVIAR_A_ETIQUETA", ""), usd: Number(E("ENVIAR_USD", "0")), id: E("ENVIAR_ID", ""), minX: Number(E("ENVIAR_MIN_X", "3")) },
 };
 const COMP = () => CFG.mode === "compresion";
 const ENSAYO = () => !CFG.live && CFG.ensayoCap > 0;
@@ -171,6 +178,18 @@ export function marginEqualizePlan(a, b, trig = CFG.emergX, eqPlan = null) {
   if (usd < 0.5) return { none: true };
   const dL = from === "S" ? usd : -usd;
   return { from, to: from === "L" ? "S" : "L", usd, antes: { L: r(a), S: r(b) }, despues: { L: r({ eq: a.eq + dL, maint: a.maint }), S: r({ eq: b.eq - dL, maint: b.maint }) } };
+}
+/** Envío único a otro live: cuánto sale de cada cartera. Mitad y mitad; si una no alcanza, la otra cubre lo que pueda. Cada cartera
+ *  conserva margen ≥ minX × mantenimiento y $1 libre. Centavos hacia abajo. */
+export function envioPlan(a, b, usd, minX = 3) {
+  const cap = (x) => Math.max(0, Math.min(x.free - 1, x.maint > 0 ? x.eq - minX * x.maint : x.eq - 1));
+  const cL = cap(a), cS = cap(b), half = usd / 2;
+  let L = Math.min(half, cL), S = Math.min(half, cS);
+  let falta = usd - L - S;
+  if (falta > 0) { const x = Math.min(falta, cL - L); L += x; falta -= x; S += Math.min(falta, cS - S); }
+  const f = (x) => Math.floor(Math.max(0, x) * 100) / 100;
+  L = f(L); S = f(S);
+  return { L: L >= 1 ? L : 0, S: S >= 1 ? S : 0, total: (L >= 1 ? L : 0) + (S >= 1 ? S : 0), tope: { L: f(cL), S: f(cS) } };
 }
 /** Cómo mandar USDC de una cartera a otra según el modo de cada una (igual que server/cctphl.mjs). */
 const UNI = (m) => m === "unifiedAccount" || m === "portfolioMargin";
@@ -301,6 +320,30 @@ export class Todas {
     if (plan.how === "usdSend") await this.ex[from].usdSend(plan.args); else await this.ex[from].sendAsset(plan.args);
     this.s.transfers++; log(`TODAS TRANSFER $${usd.toFixed(2)} ${from}→${to} (${why}) · ${plan.how}`);
     return true;
+  }
+  /** Envío único (ENVIAR_*) a la cartera de longs de otro live derivado de la misma llave. true = mandó algo. */
+  async envioUnico(st) {
+    const { label, usd, id, minX } = CFG.envio;
+    const pk = process.env.PRIVATE_KEY;
+    if (!label || label === CFG.label || !pk) { log(`TODAS ERROR envío ${id}: etiqueta "${label}" no válida`); return false; }
+    const dest = new ethers.Wallet(deriveKey(pk, `${label}-long`)).address;
+    if ([this.addr.L, this.addr.S].some((a) => a.toLowerCase() === dest.toLowerCase())) { log(`TODAS ERROR envío ${id}: el destino es una cartera propia`); return false; }
+    const plan = envioPlan(st.L, st.S, usd, minX);
+    const info = { id, a: `${label}-long`, destino: dest, pedido: usd, L: plan.L, S: plan.S, total: r6(plan.total), tope: plan.tope, min_x: minX,
+      margen_vs_mant_antes: { L: r6(st.L.maint > 0 ? st.L.eq / st.L.maint : 0), S: r6(st.S.maint > 0 ? st.S.eq / st.S.maint : 0) } };
+    if (!CFG.live) { log(`TODAS (simulado) ENVIO ${J(info)}`); return false; }
+    this.s.envios = [...(this.s.envios ?? []), id]; this.save(); // marcado antes de mandar: nunca se repite, aunque el proceso caiga a medias
+    if (!(plan.total >= 1)) { log(`TODAS ENVIO OMITIDO ${J(info)} (sin margen que sobre)`); return false; }
+    let destMode = null; try { const j = await this.info.userAbstraction({ user: dest }); destMode = typeof j === "string" ? j : null; } catch { destMode = null; }
+    const hecho = {};
+    for (const w of ["L", "S"]) {
+      if (!(plan[w] >= 1)) continue;
+      const sp = sendPlan(await this.mode(w), destMode, dest, plan[w], this.usdcToken);
+      try { if (sp.how === "usdSend") await this.ex[w].usdSend(sp.args); else await this.ex[w].sendAsset(sp.args); hecho[w] = plan[w]; }
+      catch (e) { log(`TODAS ERROR envío ${id} desde ${w}: ${e.message}`); }
+    }
+    log(`TODAS ENVIO HECHO ${J({ ...info, mandado: hecho })}`);
+    return Object.keys(hecho).length > 0;
   }
   /** USDC suelto en el spot de una cartera estándar → su perp (el dinero que llega por sendAsset a spot). */
   async sweepSpot(w, a) {
@@ -444,6 +487,10 @@ export class Todas {
       if (dl && dl <= soon) { if (await this.closeLot(l, `plazo ${CFG.holdH} h`, mids)) cerradas++; }
     }
     if (cerradas) { [st.L, st.S] = await this.readBoth(mids); log(`TODAS TANDA ORDEN: cerré ${cerradas} piernas que vencían antes de abrir la tanda`); }
+    // 1b) envío único a otro live (Jose 29 dic: "Partir Tijera en dos"): con el margen que liberó lo vencido, antes de medir la tanda
+    if (CFG.envio.usd > 0 && CFG.envio.id && !(this.s.envios ?? []).includes(CFG.envio.id)) {
+      try { if (await this.envioUnico(st)) [st.L, st.S] = await this.readBoth(mids); } catch (e) { log(`TODAS ERROR envío ${CFG.envio.id}: ${e.message}`); }
+    }
     // 2) tamaño: con recarga, lo que falta para que las tandas activas sumen equity × LEV
     const eqSide = (st.L.eq + st.S.eq) / 2;
     const activas = this.s.tandas.filter((t) => t.deadline > soon);
@@ -631,7 +678,7 @@ export class Todas {
             o.closed_t = now; opClosed = true;
             const legs = this.s.cierres.filter((c) => c.op === op);
             log(`TODAS OPERACION ${o.coin} cerrada ${J({ op, pnl_bruto_usd: r6(legs.reduce((a, c) => a + c.pnl_bruto_usd, 0)), horas: r6((now - o.t) / H) })}`);
-            if (tz && now < tz.deadline - M15) o.reopen_at = Math.ceil(now / M15) * M15;
+            if (CFG.reopen && tz && now < tz.deadline - M15) o.reopen_at = Math.ceil(now / M15) * M15;
           }
           if (o.reopen_at && now >= o.reopen_at && tz && now < tz.deadline - M15) {
             const need = (o.usd / CFG.lev) * 1.05;
@@ -684,7 +731,8 @@ export class Todas {
     const dias = start ? (now - start) / (24 * H) : 0, pnl = eq - metido;
     const last = this.s.tandas.at(-1);
     const s = {
-      estrategia: `LIVE entrar en todas: long + short en las monedas más volátiles (≥ ${CFG.levMin}x), trailing ${CFG.trail * 100} % solo en ganancia, ${CFG.holdH} h, ${CFG.lev}x cruzado, 2 carteras, mín. $${CFG.minLeg} por pierna`,
+      estrategia: `LIVE entrar en todas: long + short en las monedas más volátiles (≥ ${CFG.levMin}x), trailing ${CFG.trail * 100} % solo en ganancia, ${CFG.holdH} h, ${CFG.lev}x cruzado, 2 carteras, mín. $${CFG.minLeg} por pierna${CFG.reopen ? "" : ", nunca reabre"}`,
+      reabre: CFG.reopen, envios: this.s.envios ?? [],
       live: CFG.live, stop: CFG.stop, cartera_long: this.addr.L, cartera_short: this.addr.S, inicio: start, ahora: now, dias: r6(dias),
       metido_usd: r6(metido), depositos: [...this.s.ledger.L.map((m) => ({ ...m, cartera: "L" })), ...this.s.ledger.S.map((m) => ({ ...m, cartera: "S" }))].sort((a, b) => a.t - b.t),
       equity_total: r6(eq), equity_long: r6(st.L.eq), equity_short: r6(st.S.eq), pnl_usd: r6(pnl), pnl_pct: metido > 0 ? r6((pnl / metido) * 100) : null,
