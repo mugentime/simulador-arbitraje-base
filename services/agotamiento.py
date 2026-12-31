@@ -30,14 +30,6 @@ WALLET_LABEL = os.environ.get("WALLET_LABEL", "agotamiento").strip()
 # Salida escrita (regla de Jose 29 dic: entrar chico con salida): si la equity cae a metido × (1 − SALIDA_PCT), cierra todo y deja de
 # abrir para siempre (queda en el estado de la cuenta: no se reabre al reiniciar mientras la equity siga debajo). 0 = sin salida.
 SALIDA_PCT = float(os.environ.get("SALIDA_PCT", "0"))
-# Cambio de variante en una cuenta que ya tenía dinero (Jose 31 dic 2026: la cuenta de E4 pasa a E1): el resultado, la salida y la
-# copia cuentan desde DESDE_MS con BASE_USD como lo metido; lo anterior fue otra estrategia y no se mezcla. Van las dos o ninguna.
-DESDE_MS = int(os.environ.get("DESDE_MS", "0"))
-BASE_USD = float(os.environ.get("BASE_USD", "0"))
-if (DESDE_MS > 0) != (BASE_USD > 0):
-    raise SystemExit("DESDE_MS y BASE_USD van juntas")
-if DESDE_MS and not 1.7e12 < DESDE_MS <= time.time() * 1000:
-    raise SystemExit("DESDE_MS debe ser una hora pasada en milisegundos")
 VERSION = "v3" if MODE == "paper" else ("live-1" if LIVE_VAR == "B" else f"live-1-{LIVE_VAR.lower()}")
 U = "https://api.hyperliquid.xyz/info"
 WS_URL = "wss://api.hyperliquid.xyz/ws"
@@ -67,9 +59,8 @@ if MODE == "live":
                   "E1": dict(B, coins=UNIV, desc=f"universo amplio ({len(UNIV)} monedas), 2 lugares, filtro BTC (réplica de E1 del paper de eficiencia)")}
     if LIVE_VAR not in _LIVE_DEFS:
         raise SystemExit(f"LIVE_VAR {LIVE_VAR} desconocida (opciones: {', '.join(_LIVE_DEFS)})")
-    if LIVE_VAR == "E1" and (len(UNIV) <= len(ALL) or (WALLET_LABEL in ("agotamiento", "agotamiento-e4") and not DESDE_MS)):
-        raise SystemExit("E1 necesita UNIVERSO (la misma lista del paper de eficiencia) y su propia WALLET_LABEL (agotamiento-e1), "
-                         "o DESDE_MS y BASE_USD si hereda la cuenta de otra variante")
+    if LIVE_VAR == "E1" and (len(UNIV) <= len(ALL) or WALLET_LABEL in ("agotamiento", "agotamiento-e4")):
+        raise SystemExit("E1 necesita UNIVERSO (la misma lista del paper de eficiencia) y su propia WALLET_LABEL (agotamiento-e1)")
     VARS = {LIVE_VAR: _LIVE_DEFS[LIVE_VAR]}
     REF = {"B": 1.94, "E4": None, "E1": None}
 else:
@@ -539,8 +530,6 @@ def ledger_movs():
         if len(r) < 500:
             break
         start = max(int(u["time"]) for u in r) + 1
-    if DESDE_MS:
-        out = [{"t": DESDE_MS, "usd": BASE_USD, "tipo": "base"}] + [m for m in out if m["t"] > DESDE_MS]
     LV["ledger"], LV["ledger_t"] = out, time.time()
     return out
 
