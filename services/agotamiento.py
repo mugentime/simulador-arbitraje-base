@@ -23,7 +23,7 @@ import json, os, time, math, sys, random, threading, traceback, bisect
 import urllib.request, urllib.error
 
 MODE = os.environ.get("MODE", "paper").strip().lower()
-# Live: qué variante copia (LIVE_VAR: B por omisión; E4 = B sin filtro BTC, Jose 29 dic 2026 "Echa a andar el live" de E4) y con qué
+# Live: qué variante copia (LIVE_VAR: B por omisión; E4 = B sin filtro BTC, Jose 29 dic 2026; E1 = B con el universo amplio, Jose 30 dic 2026 "adelante") y con qué
 # etiqueta se deriva su cuenta (WALLET_LABEL: "agotamiento" por omisión = la cuenta de B; E4 usa "agotamiento-e4").
 LIVE_VAR = os.environ.get("LIVE_VAR", "B").strip().upper()
 WALLET_LABEL = os.environ.get("WALLET_LABEL", "agotamiento").strip()
@@ -55,11 +55,14 @@ UNIV = list(dict.fromkeys(ALL + UNIV))  # universo amplio = las 37 + las de la l
 B = dict(coins=ALL, L=36, vrat=0.5, clim=2.0, H=144, slots=2, btc=True, maxnew=1, trail=None)
 if MODE == "live":
     _LIVE_DEFS = {"B": dict(B, desc="37 monedas, 2 lugares + filtro BTC + 1 por vela (réplica del paper)"),
-                  "E4": dict(B, btc=False, desc="37 monedas, 2 lugares, sin filtro BTC (réplica de E4 del paper de eficiencia)")}
+                  "E4": dict(B, btc=False, desc="37 monedas, 2 lugares, sin filtro BTC (réplica de E4 del paper de eficiencia)"),
+                  "E1": dict(B, coins=UNIV, desc=f"universo amplio ({len(UNIV)} monedas), 2 lugares, filtro BTC (réplica de E1 del paper de eficiencia)")}
     if LIVE_VAR not in _LIVE_DEFS:
         raise SystemExit(f"LIVE_VAR {LIVE_VAR} desconocida (opciones: {', '.join(_LIVE_DEFS)})")
+    if LIVE_VAR == "E1" and (len(UNIV) <= len(ALL) or WALLET_LABEL in ("agotamiento", "agotamiento-e4")):
+        raise SystemExit("E1 necesita UNIVERSO (la misma lista del paper de eficiencia) y su propia WALLET_LABEL (agotamiento-e1)")
     VARS = {LIVE_VAR: _LIVE_DEFS[LIVE_VAR]}
-    REF = {"B": 1.94, "E4": None}
+    REF = {"B": 1.94, "E4": None, "E1": None}
 else:
     VARS = {
         "B0": dict(B, desc="control: B igual (37 monedas, 2 lugares, filtro BTC)"),
